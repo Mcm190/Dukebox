@@ -119,7 +119,7 @@ void match_display(SDL_Window* w, const Settings& s) {
 
 // Frame rate and speed in the corner, in SDL's built-in letters.
 struct Counter {
-    u64 at = 0, frames = 0, pictures = 0, clock = 0;
+    u64 at = 0, frames = 0, pictures = 0;
     bool shown = false;
     void tick(SDL_Window* w, bool on) {
         if (!on) { if (shown) gpu::set_overlay(1, {}, 0, 0); shown = false; at = 0; return; }
@@ -127,15 +127,14 @@ struct Counter {
         if (at && now - at < 500000000) return;
         const auto s = gpu::stats();
         const double t = double(now - at) * 1e-9;
-        const u64 clock_now = now_ns();
         if (at) {
             char line[64];
-            std::snprintf(line, sizeof line, "%.0f fps  %.0f%%", double(s.pictures - pictures) / t, double(clock_now - clock) * 1e-7 / t);
+            std::snprintf(line, sizeof line, "%.0f fps  %.0f%%", double(s.pictures - pictures) / t, double(s.frames - frames) / t * 1001 / 600);  // the console's 59.94 steps a second are 100 %
             int ww = 0, wh = 0;
             SDL_GetWindowSizeInPixels(w, &ww, &wh);
             draw(line, std::max(1, int(std::lround(wh / 480.0))));
         }
-        at = now; frames = s.frames; pictures = s.pictures; clock = clock_now;
+        at = now; frames = s.frames; pictures = s.pictures;
     }
     void draw(const char* text, int scale) {
         const int n = int(std::strlen(text)), w = (n * 8 + 8) * scale, h = 14 * scale;

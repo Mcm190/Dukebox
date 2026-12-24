@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -38,7 +39,7 @@ int hud_place = -1;
 int (*hud_place_box)(float, float, float, float) = nullptr;
 
 namespace {
-constexpr int kFrames = 3;
+constexpr int kFrames = 5;  // one on the card, one being recorded, one being described, and room to fall behind a little
 constexpr char kStatesMagic[] = "DUKEST01";  // changes with PipelineKey or the shaders' constants
 constexpr VkFormat kColor = VK_FORMAT_B8G8R8A8_UNORM, kDepth = VK_FORMAT_D32_SFLOAT_S8_UINT;
 
@@ -67,6 +68,7 @@ struct PerFrame {
     Frame frame;
     Pass pass[2];
     Buffer staging;
+    std::chrono::steady_clock::time_point handed_over;
     std::vector<std::function<void()>> garbage;  // destroyed once the card is done with this frame
 };
 
@@ -462,6 +464,13 @@ struct Recorder {
     void clear(const Clear& k) {
         begin();
         if (!rendering) return;
+        if (k.flags & kClearSides) {
+            const u32 side = is_screen(color->desc) ? u32(std::lround((1 - fit(kPlaceCentre).scale) / 2 * float(color->w))) : 0;  // the picture comes next and has the last word at the seam
+            const VkClearAttachment black{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
+            const VkClearRect sides[2] = {{{{0, 0}, {side + 2, color->h}}, 0, 1}, {{{s32(color->w - side - 2), 0}, {side + 2, color->h}}, 0, 1}};
+            if (side) vkCmdClearAttachments(c, 1, &black, 2, sides);
+            return;
+        }
         VkClearAttachment a[2]; u32 n = 0;
         if (k.flags & 0xF0) {
             a[n] = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
@@ -635,7 +644,7 @@ std::vector<TransformBlock> in_between(const Frame& f) {
     return t;
 }
 
-void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms, bool uploads) {
+void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms, bool uploads, bool unseen = false) {
     const Frame& f = p.frame;
     const VkCommandBuffer c = s.cmd;
     Recorder r{c, f};
@@ -672,8 +681,10 @@ void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms,
         }
     } else for (auto& u : f.uploads) upload(c, u, 0);
 
-    for (auto& k : f.commands) switch (k.kind) {
-        case Command::Target: r.end(); r.at = f.targets[k.index]; break;
+    // Of a frame nobody will see, only what later ones may use is made: textures and pictures other than the screen.
+    bool idle = false;
+    for (auto& k : f.commands) if (!idle || k.kind == Command::Target) switch (k.kind) {
+        case Command::Target: r.end(); r.at = f.targets[k.index]; idle = unseen && r.at.color.addr == f.show.addr; break;
         case Command::Clear: r.clear(f.clears[k.index]); break;
         case Command::Copy: r.copy(f.copies[k.index]); break;
         case Command::Draw: r.draw(f.draws[k.index]); break;
@@ -999,10 +1010,68 @@ float display_rate() {
         if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate > 0) rate = m->refresh_rate;
     return rate;
 }
+void recycle(std::deque<PerFrame*>& flying) {
+    while (flying.size() > 1) {
+        PerFrame* o = flying.front();
+        flying.pop_front();
+        reclaim(*o);
+        { std::lock_guard l(mutex); free_frames.push_back(o); }
+        changed.notify_all();
+    }
+}
+void finish(Pass& s) {  // hands the work to the card without showing anything
+    vkCmdWriteTimestamp2(s.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.times, 1);
+    check(vkEndCommandBuffer(s.cmd), "vkEndCommandBuffer");
+    VkCommandBufferSubmitInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    ci.commandBuffer = s.cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1; si.pCommandBufferInfos = &ci;
+    check(vkQueueSubmit2(queue, 1, &si, s.fence), "vkQueueSubmit2");
+    s.used = true;
+}
+// The game takes one step per frame it hands over, so waiting for a slow computer would slow the game down. Instead the
+// frame rate gives way: first the pictures in between are left out for a while, then whole frames go undrawn.
+class Pace {
+public:
+    // Before each frame: how long it has been waiting to be drawn.
+    void waited(double ms, double due) {
+        behind_ = ms > 0.4 * due;
+        frames_++;
+        if (behind_ && doubled_ && ++late_ >= 3) {
+            const auto t = std::chrono::steady_clock::now();
+            rest_ = t - resume_ < std::chrono::seconds(10) ? std::min(rest_ * 2, 64) : 2;
+            resume_ = t + std::chrono::seconds(rest_);
+            late_ = 0;
+        }
+        if (frames_ >= 60) frames_ = late_ = 0;
+    }
+    bool behind() const { return behind_; }
+    bool may_double() const { return std::chrono::steady_clock::now() >= resume_; }
+    void drew(bool doubled) { doubled_ = doubled; }
+private:
+    std::chrono::steady_clock::time_point resume_{};
+    int frames_ = 0, late_ = 0, rest_ = 2;
+    bool behind_ = false, doubled_ = false;
+};
+// Can a frame go undrawn? Not when it keeps something of the screen for later.
+bool can_skip(const Frame& f) {
+    if (!f.copies.empty()) return false;
+    const SetTarget* at = nullptr;
+    for (auto& k : f.commands) {
+        if (k.kind == Command::Target) at = &f.targets[k.index];
+        else if (k.kind == Command::Draw && at && at->color.addr != f.show.addr)
+            for (auto& t : f.draws[k.index].texture) if (t.kind == TextureRef::Target && t.id == f.show.addr) return false;
+    }
+    return true;
+}
 void render_loop() {
     using clock = std::chrono::steady_clock;
     std::deque<PerFrame*> flying;
     clock::time_point arrived{};
+    Pace pace;
+    int skipped = 0;
+    const char* const test = std::getenv("DUKEBOX_PICTURE_MS");  // makes every picture take longer, to see how that is handled
+    const int extra = test ? std::atoi(test) : 0;
     for (;;) {
         PerFrame* p;
         {
@@ -1014,12 +1083,27 @@ void render_loop() {
         }
         now = p;
         const auto t0 = clock::now();
-        const bool steady = t0 - arrived < std::chrono::milliseconds(25);  // the game shows a frame every 16.7 ms
+        const double since = std::chrono::duration<double, std::milli>(t0 - arrived).count();
+        const bool steady = since < 40;  // the game shows a frame every 16.7 ms
         arrived = t0;
         choose_shape(p->frame);
+        pace.waited(std::chrono::duration<double, std::milli>(t0 - p->handed_over).count(), double(frame_period()) * 1e-6);
+        if (pace.behind() && skipped < 3 && can_skip(p->frame)) {
+            skipped++;
+            pace.drew(false);
+            begin(p->pass[1]);
+            record(*p, p->pass[1], p->frame.transforms, true, true);
+            finish(p->pass[1]);
+            remember(p->frame);
+            { std::lock_guard l(mutex); totals.frames++; }
+            flying.push_back(p);
+            recycle(flying);
+            continue;
+        }
+        skipped = 0;
         const float hz = display_rate();
         const int want = settings.in_between;
-        const bool between = steady && !before.transforms.empty() && (want == 2 || (want == 1 && hz > 100));
+        const bool between = steady && pace.may_double() && !before.transforms.empty() && (want == 2 || (want == 1 && hz > 100));
         if (const bool f = between && hz < 100; f != free_running) { free_running = f; swap_stale = true; }
         float ms = 0;
         if (between) {
@@ -1027,6 +1111,7 @@ void render_loop() {
             const auto r0 = clock::now();
             record(*p, p->pass[0], in_between(p->frame), true);
             ms = std::chrono::duration<float, std::milli>(clock::now() - r0).count();
+            if (extra) std::this_thread::sleep_for(std::chrono::milliseconds(extra));
             present(*p, p->pass[0], false);
             // Half a game frame later. A 120 Hz display keeps the time by itself.
             if (hz < 100 || hz > 125) std::this_thread::sleep_until(t0 + std::chrono::microseconds(8300));
@@ -1035,8 +1120,10 @@ void render_loop() {
         const auto r0 = clock::now();
         record(*p, p->pass[1], p->frame.transforms, !between);
         ms += std::chrono::duration<float, std::milli>(clock::now() - r0).count();
+        if (extra) std::this_thread::sleep_for(std::chrono::milliseconds(extra));
         remember(p->frame);
         present(*p, p->pass[1], true);
+        pace.drew(between);
         {
             std::lock_guard l(mutex);
             totals.frames++; totals.pictures += between ? 2 : 1;
@@ -1046,13 +1133,7 @@ void render_loop() {
             totals.cpu_ms = totals.cpu_ms * 0.9f + ms * 0.1f;
         }
         flying.push_back(p);
-        while (flying.size() > 1) {  // one frame on the card, one being recorded, one being described
-            PerFrame* o = flying.front();
-            flying.pop_front();
-            reclaim(*o);
-            { std::lock_guard l(mutex); free_frames.push_back(o); }
-            changed.notify_all();
-        }
+        recycle(flying);
     }
     for (auto* p : flying) reclaim(*p);
 }
@@ -1334,7 +1415,7 @@ Frame* frame_begin() {
     return &p->frame;
 }
 void frame_submit(Frame* f) {
-    for (auto& p : frames) if (&p.frame == f) { std::lock_guard l(mutex); queued.push_back(&p); }
+    for (auto& p : frames) if (&p.frame == f) { std::lock_guard l(mutex); p.handed_over = std::chrono::steady_clock::now(); queued.push_back(&p); }
     changed.notify_all();
 }
 void* frame_alloc(Frame* f, u32 bytes, u32 al, BufferRef* ref) {

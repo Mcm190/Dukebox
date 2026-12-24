@@ -444,8 +444,10 @@ u32 stage_word(int s, Stage op, bool alpha) {
 extern FILE* dump;
 void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Source* src, const std::vector<u32>& indices, const TransformBlock& x, const PixelBlock& p);
 
+bool backdrop;  // the last draw that was placed is a picture behind everything, made for 4:3
 // How a draw sits on a picture that is wider than the console's.
 int place_of(const Layout& l, const Source* src, u32 first, u32 last) {
+    backdrop = false;
     const TargetDesc& t = current_target.color;
     const TargetDesc back = describe(d.back[0]);
     if (t.width != back.width || t.height != back.height) return kPlaceStretch;  // not the screen: left alone
@@ -461,10 +463,12 @@ int place_of(const Layout& l, const Source* src, u32 first, u32 last) {
         top = std::min(top, y); bottom = std::max(bottom, y);
     }
     if (hud_place_box) if (const int p = hud_place_box(low, top, high, bottom); p >= 0) return p;
-    if (low > 1 || high < float(t.width) - 1) return kPlaceCentre;
     const u32 tex = d.texture_res[0];
-    if (!tex || (!d.ps && (ts(0, tColorOp) & 31) <= 1)) return kPlaceStretch;
-    return target_at(physical(r32(tex + 4))) ? kPlaceStretch : kPlaceCentre;
+    // The game cleared the screen before, in a colour that the picture hid on the console.
+    backdrop = tex && !simple(sBlend) && low < 1 && top < 1 && bottom > float(t.height) - 1 && high > float(t.width) / 2;
+    if (low > 1 || high < float(t.width) - 1) return kPlaceCentre;
+    if (!tex || (!d.ps && (ts(0, tColorOp) & 31) <= 1) || target_at(physical(r32(tex + 4)))) { backdrop = false; return kPlaceStretch; }
+    return kPlaceCentre;
 }
 
 void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& indices, int topology, u64 identity) {
@@ -622,6 +626,11 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
     if (added) frame->pipelines.push_back(k);
     dr.pipeline = it->second;
     dr.identity = identity;
+    if (backdrop) {
+        frame->commands.push_back({Command::Clear, u32(frame->clears.size())});
+        frame->clears.push_back({kClearSides, 0, 0, 0, {}});
+        backdrop = false;
+    }
     frame->commands.push_back({Command::Draw, u32(frame->draws.size())});
     frame->draws.push_back(dr);
     if (dump) dump_draw(dr, k, l, src, indices, x, p);
@@ -1148,6 +1157,7 @@ const Entry kEntries[] = {
 }  // namespace
 
 void set_frame_period(u64 ns) { vblank_ns = ns; }
+u64 frame_period() { return vblank_ns; }
 void dump_draws(const std::string& path) { std::lock_guard l(dump_lock); dump_wanted = path; }
 
 bool install_d3d8(std::string* error) {

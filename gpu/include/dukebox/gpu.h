@@ -46,6 +46,7 @@ bool write_png(const std::string& path, const Image& image);
 
 // How long the console's frame lasts: 16683333 ns, unless the display is nearly as fast and should set the pace.
 void set_frame_period(u64 ns);
+u64 frame_period();
 
 // Writes what the game draws in its next frame to a text file, a paragraph per draw.
 void dump_draws(const std::string& path);

@@ -88,7 +88,8 @@ struct Draw {
 };
 struct TargetDesc { u32 addr = 0; u16 width = 0, height = 0; u8 format = 0, pad[3] = {}; };  // format: the D3DFORMAT
 struct SetTarget { TargetDesc color, depth; };
-struct Clear { u32 flags, color, stencil; float z; s32 rect[4]; };  // flags: D3DCLEAR_*
+struct Clear { u32 flags, color, stencil; float z; s32 rect[4]; };  // flags: D3DCLEAR_*, or:
+constexpr u32 kClearSides = 0x100;  // what a widened picture has beyond the console's becomes black
 struct Copy { TargetDesc from, to; s32 src[4], dst[2]; };
 
 struct Command { enum Kind : u32 { Draw, Target, Clear, Copy } kind; u32 index; };
