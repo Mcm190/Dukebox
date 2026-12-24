@@ -1,0 +1,17 @@
+# dukebox-translate: Xbox executable in, C out. Runs on the player's PC, so it depends on nothing at run time.
+set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_MAN OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
+set(ZYAN_FORCE_ASSERTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git
+  GIT_TAG v4.1.1 GIT_SHALLOW ON EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(zydis)
+add_executable(dukebox-translate src/main.cpp src/xbe.cpp src/analysis.cpp src/emit.cpp)
+target_include_directories(dukebox-translate PRIVATE ${PROJECT_SOURCE_DIR}/third_party/tomlplusplus/include)
+target_link_libraries(dukebox-translate PRIVATE Zydis)
+if(WIN32)
+  target_link_options(dukebox-translate PRIVATE -static)
+endif()

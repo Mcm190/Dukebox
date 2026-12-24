@@ -1,0 +1,5 @@
+find_package(Threads REQUIRED)
+add_library(duke_runtime STATIC src/memory.cpp src/threads.cpp src/program.cpp src/kernel.cpp src/files.cpp src/sha1.cpp)
+target_include_directories(duke_runtime PUBLIC include PRIVATE src)
+target_compile_options(duke_runtime PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+target_link_libraries(duke_runtime PUBLIC Threads::Threads)
