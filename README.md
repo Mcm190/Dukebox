@@ -19,7 +19,7 @@ Named after the Duke, the original Xbox's enormous controller.
 - **A menu over the running game**: both stick buttons (L3 + R3), F1 or Escape. Everything in it counts at once.
 - **Any resolution** from 480p to 8K, and **4:3, 16:10, 16:9, 21:9 and 32:9**, or whatever shape the window has. The view
   gets wider, never stretched, and the HUD can stay in the middle or move out to the edges.
-- **120 pictures a second** from a 60 Hz game, by moving everything half-way between two frames.
+- **120 frames a second** from a 60 Hz game, by moving everything half-way between two frames.
 - **Controllers, keyboard and mouse**, all rebindable, with rumble.
 - **Texture packs** (PNG) and **file mods**, by dropping them into a folder.
 - **Packages** for Linux (AppImage) and Windows (zip), both built on Linux.
