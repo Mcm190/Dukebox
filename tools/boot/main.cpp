@@ -1,19 +1,31 @@
-// dukebox-boot: runs a translated game library without a window. For bringing up a new game.
-//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast]
+// dukebox-boot: runs a translated game library with nothing around it. For bringing up a new game.
+//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast] [--window] [--scale N] [--shots DIR EVERY] [--validate]
 #include <dlfcn.h>
+#include <SDL3/SDL.h>
+#include <dukebox/audio.h>
+#include <dukebox/gpu.h>
+#include <dukebox/input.h>
 #include <dukebox/runtime.h>
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 
 int main(int argc, char** argv) {
     if (argc < 4) return 2;
-    int seconds = 10;
+    int seconds = 10, every = 60;
+    bool windowed = false;
+    std::string shots;
     for (int i = 4; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") duke::trace_kernel = true;
         if (a == "--fast") duke::fast_clock = true;
         if (a == "--seconds") seconds = std::atoi(argv[++i]);
+        if (a == "--window") windowed = true;
+        if (a == "--validate") duke::gpu::settings.validation = true;
+        if (a == "--scale") duke::gpu::settings.render_scale = float(std::atof(argv[++i]));
+        if (a == "--shots") { shots = argv[++i]; every = std::atoi(argv[++i]); }
     }
     void* lib = dlopen(argv[1], RTLD_NOW);
     if (!lib) { duke::log("%s", dlerror()); return 1; }
@@ -29,8 +41,37 @@ int main(int argc, char** argv) {
     if (e = duke::load_xbe(xbe, &p); !e.empty()) { duke::log("%s", e.c_str()); return 1; }
     duke::bind_game(entry());
     duke::log("%s (%08X), entry %08X", p.title.c_str(), p.title_id, p.entry);
-    std::thread([=] { std::this_thread::sleep_for(std::chrono::seconds(seconds)); duke::log("time is up"); duke::fatal("stopped here"); }).detach();
-    duke::run(p);
-    duke::log("ended");
-    std::_Exit(0);
+    SDL_Window* window = nullptr;
+    if (windowed) {
+        SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+        window = SDL_CreateWindow(p.title.c_str(), 1280, 960, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+    }
+    if (!duke::gpu::start(window, &e) || !duke::gpu::install_d3d8(&e) || !duke::audio::start(&e) || !duke::input::start(&e)) { duke::log("%s", e.c_str()); return 1; }
+    std::thread([&] { duke::run(p); duke::log("ended"); std::_Exit(0); }).detach();
+    if (!shots.empty()) std::thread([&] {
+        for (u64 last = 0;; std::this_thread::sleep_for(std::chrono::milliseconds(2))) {
+            const u64 n = duke::gpu::stats().frames;
+            if (n / u64(every) == last / u64(every)) continue;
+            last = n;
+            duke::gpu::Image m;
+            char name[32];
+            std::snprintf(name, sizeof name, "/%06llu.png", (unsigned long long)n);
+            if (duke::gpu::capture(&m)) duke::gpu::write_png(shots + name, m);
+        }
+    }).detach();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (std::chrono::steady_clock::now() < until) {
+        SDL_Event ev;
+        while (window && SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) std::_Exit(0);
+            duke::input::event(ev);
+        }
+        duke::input::update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto st = duke::gpu::stats();
+    duke::log("time is up: %llu frames, last with %u draws, %u vertices; %u textures, %u pipelines; %.2f ms to record, %.2f ms on the card", (unsigned long long)st.frames, st.draws, st.vertices, st.textures, st.pipelines, st.cpu_ms, st.gpu_ms);
+    const auto as = duke::audio::stats();
+    duke::log("sound: %u buffers, %u playing, peak %.3f", as.buffers, as.playing, as.peak);
+    duke::fatal("stopped here");
 }

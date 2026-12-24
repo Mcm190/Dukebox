@@ -59,6 +59,11 @@ u32 guest_call(DukeCtx* c, u32 addr, std::initializer_list<u32> args, u32 ecx = 
 // Replaces a guest function. The hook sees the state right after the call: [esp] is the return address.
 using Hook = std::function<void(DukeCtx*)>;
 void hook(u32 addr, Hook fn);
+// The same without any indirection: `fn` takes the function's place in the call table.
+void replace(u32 addr, DukeFn fn);
+// Address of a library function or variable by name, 0 when the game has none.
+u32 symbol(const char* name);
+int d3d_build();
 void probe(u32 addr, Hook fn);
 DukeFn original(u32 addr);  // the translated function, also when hooked
 // Returns from a hook: pops the return address and `args` stack arguments.
@@ -71,6 +76,8 @@ void run(const Program& p);
 void stop();
 bool stopping();
 void poke();  // makes the running guest code look at interrupts and timers soon (any thread)
+
+void sleep_until(u64 ns);  // guest thread: other guest threads run meanwhile
 
 // ---- interrupts ----
 enum Irq { kIrqUsb0 = 1, kIrqGpu = 3, kIrqApu = 5, kIrqAc97 = 6, kIrqIde = 14 };

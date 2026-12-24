@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "symbols.h"
 #include "xbe.h"
 
 namespace duke {
@@ -22,8 +23,12 @@ struct Config {
     std::vector<std::pair<uint32_t, uint32_t>> data;  // [from, to) inside code sections: never code
     std::vector<uint32_t> seeds;                      // further function entries
     std::vector<uint32_t> hooks;                      // functions the host may replace: always called through the table
+    std::map<std::string, uint32_t> names;            // library functions and variables, for the runtime
+    int d3d_build = 0;                                // version of the game's Direct3D library
     std::vector<uint32_t> probes;                     // instructions before which the host is called
     std::string load(const std::string& path);
+    // Adds what signatures find in the program; [symbols] in the file wins over them.
+    void add_symbols(const Xbe& xbe);
 };
 
 struct Insn {
@@ -51,6 +56,7 @@ struct Analysis {
     std::unordered_map<uint32_t, Insn> insns;
     std::unordered_set<uint32_t> bad;                    // does not decode
     std::set<uint32_t> entries;
+    std::map<std::string, int> missing_sections;         // called, but not listed as code in the configuration
     std::map<uint32_t, Function> functions;
     std::unordered_map<uint32_t, std::vector<uint32_t>> tables;  // jmp instruction -> targets
     std::vector<uint8_t> covered;                        // per image byte: 1 instruction, 2 jump table

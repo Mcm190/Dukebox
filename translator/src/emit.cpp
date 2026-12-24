@@ -1213,9 +1213,11 @@ bool emit(Analysis& an, const std::string& dir, int shards) {
     for (auto& [a, f] : an.functions) t += fmt("{0x%Xu,f_%08X},\n", a, a);
     t += "};\nstatic const u32 hooks[]={";
     for (uint32_t h : an.cfg.hooks) t += fmt("0x%Xu,", h);
-    t += fmt("0};\nstatic const DukeGame game={DUKE_ABI,\"%s\",0x%llXull,funcs,%zu,hooks,%zu,&duke_host,&duke_poll};\n"
+    t += "0};\nstatic const DukeSymbol symbols[]={\n";
+    for (auto& [n, a] : an.cfg.names) t += fmt("{\"%s\",0x%Xu},\n", n.c_str(), a);
+    t += fmt("{0,0}};\nstatic const DukeGame game={DUKE_ABI,\"%s\",0x%llXull,funcs,%zu,hooks,%zu,&duke_host,&duke_poll,symbols,%zu,%d};\n"
              "#ifdef _WIN32\n__declspec(dllexport)\n#else\n__attribute__((visibility(\"default\")))\n#endif\nconst DukeGame* duke_game(void){return &game;}\n",
-             an.cfg.id.c_str(), (unsigned long long)an.xbe.code_hash(an.cfg.sections), an.functions.size(), an.cfg.hooks.size());
+             an.cfg.id.c_str(), (unsigned long long)an.xbe.code_hash(an.cfg.sections), an.functions.size(), an.cfg.hooks.size(), an.cfg.names.size(), an.cfg.d3d_build);
     if (!put("game_table.c", t)) return false;
     std::printf("%d files, %zu instructions, %zu not translated (they stop the game if reached)\n", shard + 1, done, traps);
     return true;

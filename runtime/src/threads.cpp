@@ -407,7 +407,9 @@ void poll_from_guest(DukeCtx* c) {
     reschedule(now_ns() - cur->ran_at > 10000000);
 }
 
+void catch_crashes();
 void run(const Program& p) {
+    catch_crashes();
     Thread* t = create_thread(p.entry, 0, 0, std::max(p.stack, 0x10000u), 0, false);
     std::thread ticker([] {
         while (!quit) {
@@ -427,3 +429,4 @@ void run(const Program& p) {
 }
 
 }  // namespace duke
+namespace duke { void sleep_until(u64 ns) { wait({}, false, false, ns); } }

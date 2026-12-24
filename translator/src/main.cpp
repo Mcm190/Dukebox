@@ -2,6 +2,7 @@
 //
 //   dukebox-translate GAME.xbe --config game.toml --out DIR [--shards N]   write DIR/game_NN.c and DIR/game_table.c
 //   dukebox-translate GAME.xbe --config game.toml --info                    what was found, without writing anything
+//   dukebox-translate GAME.xbe --config game.toml --symbols                 library functions found in it
 //   dukebox-translate GAME.xbe --config game.toml --census                  instruction use by section
 //   dukebox-translate GAME.xbe --config game.toml --list ADDR               one function, disassembled
 #include <algorithm>
@@ -21,7 +22,7 @@ using namespace duke;
 int main(int argc, char** argv) {
     std::string xbe_path, cfg_path, out;
     int shards = 64;
-    bool info = false, census = false;
+    bool info = false, symbols = false, census = false;
     uint32_t list = 0;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -30,11 +31,12 @@ int main(int argc, char** argv) {
         else if (a == "--out") out = val();
         else if (a == "--shards") shards = std::max(1, std::atoi(val().c_str()));
         else if (a == "--info") info = true;
+        else if (a == "--symbols") symbols = true;
         else if (a == "--census") census = true;
         else if (a == "--list") list = uint32_t(std::strtoul(val().c_str(), nullptr, 16));
         else xbe_path = a;
     }
-    if (xbe_path.empty() || cfg_path.empty() || (out.empty() && !info && !census && !list)) {
+    if (xbe_path.empty() || cfg_path.empty() || (out.empty() && !info && !census && !list && !symbols)) {
         std::fprintf(stderr, "usage: dukebox-translate GAME.xbe --config game.toml (--out DIR [--shards N] | --info | --census | --list ADDR)\n");
         return 2;
     }
@@ -44,6 +46,12 @@ int main(int argc, char** argv) {
     if (std::string e = xbe.load({std::istreambuf_iterator<char>(f), {}}); !e.empty()) { std::fprintf(stderr, "%s: %s\n", xbe_path.c_str(), e.c_str()); return 3; }
     Config cfg;
     if (std::string e = cfg.load(cfg_path); !e.empty()) { std::fprintf(stderr, "%s: %s\n", cfg_path.c_str(), e.c_str()); return 2; }
+    cfg.add_symbols(xbe);
+    if (symbols) {
+        std::printf("Direct3D %d\n", cfg.d3d_build);
+        for (auto& [n, a] : cfg.names) std::printf("%08X %s\n", a, n.c_str());
+        return 0;
+    }
     Analysis an(xbe, cfg);
     an.run();
     size_t code = 0, total = 0;
@@ -52,6 +60,7 @@ int main(int argc, char** argv) {
             for (uint32_t a = s.va; a < s.va + s.raw_size && a < s.va + s.vsize; a++) { total++; code += an.covered[a - xbe.base] != 0; }
     std::printf("%s: %zu functions, %zu instructions, %zu of %zu code bytes (%.1f%%), code hash %016llX\n", cfg.id.c_str(), an.functions.size(),
                 an.insns.size(), code, total, 100.0 * double(code) / double(std::max<size_t>(1, total)), (unsigned long long)xbe.code_hash(cfg.sections));
+    for (auto& [n, k] : an.missing_sections) std::fprintf(stderr, "warning: section %s is called %d times but is not listed under [code] sections\n", n.c_str(), k);
     if (info) {
         for (auto& w : an.warnings) std::printf("  %s\n", w.c_str());
         for (auto& s : xbe.sections) {

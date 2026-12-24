@@ -23,6 +23,8 @@ std::string Config::load(const std::string& path) {
         addrs("seeds", seeds);
         addrs("hooks", hooks);
         addrs("probes", probes);
+        if (auto* a = t["symbols"].as_table())
+            for (auto& [k, v] : *a) names[std::string(k.str())] = uint32_t(v.value_or(int64_t(0)));
         if (auto* a = t["code"]["data"].as_array())
             for (auto& v : *a)
                 if (auto* p = v.as_array(); p && p->size() == 2)
@@ -31,6 +33,19 @@ std::string Config::load(const std::string& path) {
         return std::string(e.description());
     }
     return sections.empty() ? "no [code] sections" : "";
+}
+
+void Config::add_symbols(const Xbe& xbe) {
+    for (auto& [n, s] : find_symbols(xbe, &d3d_build)) names.try_emplace(n, s.addr);
+    for (auto& [n, a] : names) if (a && replaceable(n) && std::find(hooks.begin(), hooks.end(), a) == hooks.end()) hooks.push_back(a);
+    // Signatures of variables are named like functions; only code can be called.
+    std::erase_if(hooks, [&](uint32_t a) {
+        const XbeSection* s = xbe.section_at(a);
+        if (!s || std::find(sections.begin(), sections.end(), s->name) == sections.end()) return true;
+        for (auto& d : data) if (a >= d.first && a < d.second) return true;
+        return false;
+    });
+    std::sort(hooks.begin(), hooks.end());
 }
 
 Analysis::Analysis(const Xbe& x, const Config& c) : xbe(x), cfg(c) {
@@ -172,6 +187,7 @@ bool Analysis::explore(uint32_t entry, bool speculative, std::vector<uint32_t>* 
                 const uint32_t t = target_of(*n);
                 if (!is_code(t)) {
                     if (speculative) return false;
+                    if (const XbeSection* x = xbe.section_at(t); x && std::find(cfg.sections.begin(), cfg.sections.end(), x->name) == cfg.sections.end()) missing_sections[x->name]++;
                 } else if (call) {
                     if (!speculative) found->push_back(t);
                 } else if (!entries.count(t) || t == entry) {

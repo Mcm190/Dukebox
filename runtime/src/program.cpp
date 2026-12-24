@@ -6,6 +6,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <signal.h>
+
+#include <csignal>
+#endif
 
 #include "kernel.h"
 #include "threads.h"
@@ -63,6 +71,27 @@ void fatal(const char* f, ...) {
     std::_Exit(5);
 }
 
+// A crash in translated code says where the game was.
+#ifdef _WIN32
+static LONG WINAPI on_crash(EXCEPTION_POINTERS* e) {
+    if (current() && e->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) fatal("The game used memory it does not have (%08X)", u32(e->ExceptionRecord->ExceptionInformation[1] - uintptr_t(mem)));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void catch_crashes() { SetUnhandledExceptionFilter(on_crash); }
+#else
+static void on_crash(int sig, siginfo_t* i, void*) {
+    std::signal(sig, SIG_DFL);
+    if (current()) fatal("The game used memory it does not have (%08X)", u32(uintptr_t(i->si_addr) - uintptr_t(mem)));
+}
+void catch_crashes() {
+    struct sigaction a{};
+    a.sa_sigaction = on_crash;
+    a.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &a, nullptr);
+    sigaction(SIGBUS, &a, nullptr);
+}
+#endif
+
 // ---- calls ----
 static void call(DukeCtx* c, u32 t) {
     if (t - image_lo < u32(table.size())) {
@@ -92,6 +121,15 @@ void hook(u32 addr, Hook fn) {
     table.at(addr - image_lo) = nullptr;
     hooks[addr] = std::move(fn);
 }
+void replace(u32 addr, DukeFn fn) {
+    if (!std::binary_search(hookable.begin(), hookable.end(), addr)) log("replacement at %08X: not listed in the translator's configuration, direct calls will miss it", addr);
+    originals.try_emplace(addr, table.at(addr - image_lo));
+    table.at(addr - image_lo) = fn;
+}
+static std::unordered_map<std::string, u32> names;
+static int d3d_version;
+u32 symbol(const char* name) { auto i = names.find(name); return i == names.end() ? 0 : i->second; }
+int d3d_build() { return d3d_version; }
 void probe(u32 addr, Hook fn) { probes[addr] = std::move(fn); }
 DukeFn original(u32 addr) {
     auto it = originals.find(addr);
@@ -133,6 +171,9 @@ void bind_game(const DukeGame* g) {
     table.assign(image_hi - image_lo, nullptr);
     for (u32 i = 0; i < g->func_count; i++) table[g->funcs[i].addr - image_lo] = g->funcs[i].fn;
     hookable.assign(g->hooks, g->hooks + g->hook_count);
+    std::sort(hookable.begin(), hookable.end());
+    for (u32 i = 0; i < g->symbol_count; i++) names[g->symbols[i].name] = g->symbols[i].addr;
+    d3d_version = int(g->d3d_build);
 }
 
 // ---- the executable ----

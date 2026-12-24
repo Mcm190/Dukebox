@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define DUKE_ABI 5
+#define DUKE_ABI 6
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -65,6 +65,8 @@ typedef struct DukeHost {
 
 typedef struct DukeFunc { u32 addr; DukeFn fn; } DukeFunc;
 
+typedef struct DukeSymbol { const char* name; u32 addr; } DukeSymbol;
+
 typedef struct DukeGame {
     u32 abi;
     const char* id;
@@ -75,6 +77,9 @@ typedef struct DukeGame {
     u32 hook_count;
     const DukeHost** host;      /* the runtime stores its own table here before running anything */
     volatile u32* poll;       /* set to nonzero to have the running code call host->poll soon */
+    const DukeSymbol* symbols;  /* Microsoft's library functions and variables in this game, sorted by name */
+    u32 symbol_count;
+    u32 d3d_build;              /* version of its Direct3D library */
 } DukeGame;
 
 /* The one symbol a compiled game library exports. */
