@@ -1,8 +1,9 @@
 // dukebox-boot: runs a translated game library with nothing around it. For bringing up a new game.
-//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast] [--window] [--scale N] [--shots DIR EVERY] [--validate] [--watch ADDRESS]... [--control FIFO]
+//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast] [--window] [--scale N] [--shots DIR EVERY] [--validate] [--wide] [--shape W/H] [--edges] [--between] [--cache DIR] [--size WxH] [--watch ADDRESS]... [--control FIFO]
 // Commands in the FIFO, one per line:
 //   press CONTROL [FRAMES]      hold a control (for example A, Start, Right trigger, Left stick left)
 //   shot FILE                   save the picture as a PNG
+//   window FILE                 the same of the whole window
 //   draws FILE                  describe every draw of the next frame
 //   peek ADDRESS [WORDS]        print memory      poke ADDRESS WORD        change it
 //   find WORD                   list where a word is in memory
@@ -46,7 +47,7 @@ static void control(const std::string& path) {
             u32 b = 0;
             w >> what >> a;
             const u32 at = u32(std::strtoul(a.c_str(), nullptr, 16));
-            if (what == "quit") std::_Exit(0);
+            if (what == "quit") { duke::gpu::shutdown(); std::_Exit(0); }
             if (what == "press") {
                 b = 8;  // names have spaces: a last word that is a number is the time
                 for (std::string more; w >> more;) if (isdigit(u8(more[0]))) b = u32(std::atoi(more.c_str())); else a += " " + more;
@@ -55,6 +56,14 @@ static void control(const std::string& path) {
             } else if (what == "shot") {
                 duke::gpu::Image m;
                 if (duke::gpu::capture(&m)) duke::gpu::write_png(a + ".part", m), std::rename((a + ".part").c_str(), a.c_str());
+            } else if (what == "window") {
+                duke::gpu::Image m;
+                if (duke::gpu::capture(&m, duke::gpu::Capture::Window)) duke::gpu::write_png(a, m);
+            } else if (what == "explain") {
+                duke::gpu::settings.explain = true;
+            } else if (what == "blend") {  // an in-between picture and the one after it
+                duke::gpu::Image m, n;
+                if (duke::gpu::capture(&m, duke::gpu::Capture::InBetween) && duke::gpu::capture(&n)) duke::gpu::write_png(a + "a.png", m), duke::gpu::write_png(a + "b.png", n);
             } else if (what == "draws") {
                 duke::gpu::dump_draws(a);
             } else if (what == "peek") {
@@ -74,7 +83,7 @@ static void control(const std::string& path) {
 
 int main(int argc, char** argv) {
     if (argc < 4) return 2;
-    int seconds = 10, every = 60;
+    int seconds = 10, every = 60, width = 1280, height = 960;
     bool windowed = false;
     std::string shots, fifo;
     std::vector<u32> watch;
@@ -88,6 +97,12 @@ int main(int argc, char** argv) {
         if (a == "--window") windowed = true;
         if (a == "--validate") duke::gpu::settings.validation = true;
         if (a == "--scale") duke::gpu::settings.render_scale = float(std::atof(argv[++i]));
+        if (a == "--wide") duke::gpu::settings.expanded = true;
+        if (a == "--shape") duke::gpu::settings.expanded = true, duke::gpu::settings.shape = float(std::atof(argv[++i]));
+        if (a == "--edges") duke::gpu::settings.hud_edges = true;
+        if (a == "--between") duke::gpu::settings.in_between = 2;
+        if (a == "--cache") duke::gpu::settings.cache_dir = argv[++i];
+        if (a == "--size") std::sscanf(argv[++i], "%dx%d", &width, &height);
         if (a == "--shots") { shots = argv[++i]; every = std::atoi(argv[++i]); }
     }
     void* lib = dlopen(argv[1], RTLD_NOW);
@@ -107,7 +122,7 @@ int main(int argc, char** argv) {
     SDL_Window* window = nullptr;
     if (windowed) {
         SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
-        window = SDL_CreateWindow(p.title.c_str(), 1280, 960, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+        window = SDL_CreateWindow(p.title.c_str(), width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     }
     if (!duke::gpu::start(window, &e) || !duke::gpu::install_d3d8(&e) || !duke::audio::start(&e) || !duke::input::start(&e)) { duke::log("%s", e.c_str()); return 1; }
     std::thread([&] { duke::run(p); duke::log("ended"); std::_Exit(0); }).detach();
@@ -124,14 +139,15 @@ int main(int argc, char** argv) {
         }
     }).detach();
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    u64 shown = 0;
+    u64 shown = 0, pictures = 0;
     auto second = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() < until) {
         if (std::chrono::steady_clock::now() - second > std::chrono::seconds(1)) {
             second += std::chrono::seconds(1);
             const auto t = duke::gpu::stats();
-            duke::log("%llu frames/s, frame %llu: %u draws, %u vertices, %.2f + %.2f ms, %u MB", (unsigned long long)(t.frames - shown), (unsigned long long)t.frames, t.draws, t.vertices, t.cpu_ms, t.gpu_ms, duke::pages_used() >> 20);
+            duke::log("%llu + %llu frames/s, frame %llu: %u draws, %u vertices, %.2f + %.2f ms, %.0f%% blended, %u MB", (unsigned long long)(t.frames - shown), (unsigned long long)(t.pictures - pictures - (t.frames - shown)), (unsigned long long)t.frames, t.draws, t.vertices, t.cpu_ms, t.gpu_ms, double(t.blended) * 100, duke::pages_used() >> 20);
             shown = t.frames;
+            pictures = t.pictures;
             std::string w;
             for (u32 at : watch) {
                 char b[64];

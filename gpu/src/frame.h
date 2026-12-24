@@ -24,7 +24,7 @@ inline Mat4 operator*(const Mat4& a, const Mat4& b) {
 // Uniform blocks, laid out as the shaders read them.
 struct TransformBlock {
     Mat4 modelview[4], clip, texture[4];
-    float screen[4], view[4];
+    float screen[4], view[4];  // view[1] is a Place until the renderer turns it into numbers
 };
 struct LightBlock {
     struct Light { float diffuse[4], specular[4], ambient[4], position[4], direction[4], atten[4], spot[4]; };

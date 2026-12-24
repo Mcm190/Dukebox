@@ -10,7 +10,7 @@ FetchContent_MakeAvailable(vulkan_headers volk vma xxhash)
 
 set(_dir ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${_dir})
-foreach(s fixed.vert pixel.frag)
+foreach(s fixed.vert pixel.frag screen.vert screen.frag)
   string(REPLACE "." "_" n ${s})
   add_custom_command(OUTPUT ${_dir}/${n}.h
     COMMAND ${DUKE_GLSLANG} -V --target-env vulkan1.3 -x -o ${_dir}/${n}.inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}

@@ -152,6 +152,8 @@ const Target* target_at(u32 addr) {
     return &i->second;
 }
 
+float rd_float(const u8* p) { float v; memcpy(&v, p, 4); return v; }
+
 // ---- matrices ----
 float z_scale() {
     const u32 f = d.ds ? r32(d.ds + 12) >> 8 & 0xFF : 0x2E;
@@ -428,6 +430,26 @@ u32 stage_word(int s, Stage op, bool alpha) {
 extern FILE* dump;
 void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Source* src, const std::vector<u32>& indices, const TransformBlock& x, const PixelBlock& p);
 
+// How a draw sits on a picture that is wider than the console's.
+int place_of(const Layout& l, const Source* src, u32 first, u32 last) {
+    const TargetDesc& t = current_target.color;
+    const TargetDesc back = describe(d.back[0]);
+    if (t.width != back.width || t.height != back.height) return kPlaceStretch;  // not the screen: left alone
+    if (hud_place >= 0) return hud_place;
+    const Layout::Attr& a = l.a[0];
+    if (a.size != 4 || a.type != 2) return kPlaceCentre;
+    // Drawn in pixels. A colour or an earlier picture over the whole width covers the wider screen too.
+    float low = 1e9f, high = -1e9f;
+    for (u32 i = first; i <= last; i++) {
+        const float x = rd_float(src[a.stream].base + size_t(i) * src[a.stream].stride + a.offset);
+        low = std::min(low, x); high = std::max(high, x);
+    }
+    if (low > 1 || high < float(t.width) - 1) return kPlaceCentre;
+    const u32 tex = d.texture_res[0];
+    if (!tex || (!d.ps && (ts(0, tColorOp) & 31) <= 1)) return kPlaceStretch;
+    return target_at(physical(r32(tex + 4))) ? kPlaceStretch : kPlaceCentre;
+}
+
 void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& indices, int topology, u64 identity) {
     if (indices.empty() || topology < 0 || !d.rt) return;
     if (l.program) { once("a vertex program is used: not translated yet, its draws are missing"); return; }
@@ -479,7 +501,7 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
     const float tw = current_target.color.width, th = current_target.color.height;
     x.screen[0] = 2 / tw; x.screen[1] = 2 / th;
     x.screen[2] = 2 * (kPixelCentre + d.off_x) / tw - 1; x.screen[3] = 2 * (kPixelCentre + d.off_y) / th - 1;
-    x.view[0] = 1; x.view[1] = 0; x.view[2] = 1; x.view[3] = std::max(1.0f, rsf(dPointSize));
+    x.view[0] = 1; x.view[1] = float(place_of(l, src, first, last)); x.view[2] = 1; x.view[3] = std::max(1.0f, rsf(dPointSize));
 
     // pixels
     PixelBlock p{};
@@ -1022,9 +1044,10 @@ FN(end_push) {
 
 FN(make_space) { once("the library wants room for commands: some function is not replaced"); ret(c, d.scratch, 0); }
 
-constexpr u64 kVblank = 16683333;  // 59.94 Hz
+// 59.94 Hz, or the display's rate (halved, ...) when that is as good as the same.
+std::atomic<u64> vblank_ns{16683333};
 // The blank is a clock that every thread sees, not a step each waiter takes: games wait for it from several at once.
-void wait_vblank() { sleep_until((now_ns() / kVblank + 1) * kVblank); }
+void wait_vblank() { const u64 p = vblank_ns; sleep_until((now_ns() / p + 1) * p); }
 FN(block_until_vblank) { wait_vblank(); ret(c, 0, 0); }
 
 FN(swap) {
@@ -1105,6 +1128,7 @@ const Entry kEntries[] = {
 };
 }  // namespace
 
+void set_frame_period(u64 ns) { vblank_ns = ns; }
 void dump_draws(const std::string& path) { std::lock_guard l(dump_lock); dump_wanted = path; }
 
 bool install_d3d8(std::string* error) {

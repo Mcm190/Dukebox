@@ -19,14 +19,34 @@ struct Pad {  // as the game sees it: 0 to 255 for buttons and triggers, -32768 
     s16 lx = 0, ly = 0, rx = 0, ry = 0;
 };
 
+// What a control is bound to. By SDL's names rather than its numbers: a file of them outlives an SDL version.
+enum class Source { None, Key, Mouse, Button, Axis };
+struct Binding {
+    Source source = Source::None;
+    std::string code;  // "W", "left" (a mouse button), "leftshoulder", "righttrigger"
+    int sign = 1;      // which half of an axis
+    bool bound() const { return source != Source::None; }
+    bool operator==(const Binding& o) const { return source == o.source && code == o.code && (source != Source::Axis || sign == o.sign); }
+    std::string text() const;  // "key:W", "mouse:left", "button:a", "axis:leftx-"; empty when unbound
+    static Binding parse(const std::string& text);
+};
+constexpr int kSlots = 2;  // either one works
+struct Bindings {
+    using Device = std::array<std::array<Binding, kSlots>, kControls>;
+    Device keyboard, gamepad;  // the keyboard and mouse are player one's; every controller uses `gamepad`
+    static Bindings defaults();
+    std::string to_text() const;
+    static Bindings from_text(const std::string& text);  // what the text doesn't mention stays at its default
+};
+void set_bindings(const Bindings& b);
+
 struct Settings {
-    // Two keys per control: SDL scancodes, or 1000 + mouse button. The keyboard and mouse are player one's.
-    std::array<std::array<int, 2>, kControls> keys;
-    float deadzone = 0.12f;
-    float mouse = 0;                       // mouse movement as the right stick, 0: off
+    enum Mouse { Off, Steer, Look };       // mouse movement as the left stick's left and right, or as the right stick
+    std::atomic<int> mouse{Off};
+    std::atomic<float> mouse_speed{1};
+    std::atomic<float> deadzone{0.12f};
     std::atomic<float> rumble{1};
     std::atomic<bool> blocked{false};      // the game sees nothing pressed (a menu is open)
-    Settings();
 };
 extern Settings settings;
 
