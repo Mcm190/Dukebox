@@ -24,6 +24,7 @@ struct Settings {  // everything but `validation` and `cache_dir` may change whi
     std::atomic<bool> explain{false};       // log what the next in-between picture could not blend
     bool validation = false;                // Vulkan's validation layer
     std::string texture_dir, texture_dump;  // a texture pack's folder; where to write the game's own textures
+    bool present_d3d12 = false;             // Windows: show the pictures through Direct3D 12; Vulkan again if it can't
     std::string cache_dir;                  // for what makes the next start smoother; empty: nothing is kept
 };
 extern Settings settings;
@@ -34,6 +35,8 @@ bool start(SDL_Window* window, std::string* error);
 void shutdown();
 // Replaces the game's Direct3D library. Call after bind_game() and before run().
 bool install_d3d8(std::string* error);
+
+const char* shown_with();  // "Vulkan" or "Direct3D 12"
 
 struct Image { int width = 0, height = 0; std::vector<u8> rgba; };
 // The next finished frame.

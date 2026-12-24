@@ -24,6 +24,7 @@
 
 #include "dukebox/gpu.h"
 #include "fixed_vert.h"
+#include "flip_d3d12.h"
 #include "frame.h"
 #include "pixel_frag.h"
 #include "screen_frag.h"
@@ -78,6 +79,7 @@ u32 family;
 VmaAllocator vma;
 VkSurfaceKHR surface;
 VkSwapchainKHR swapchain;
+std::unique_ptr<FlipD3d12> flip;     // instead of a surface and a swapchain
 VkExtent2D extent;
 std::vector<VkImage> swap_images;
 std::vector<VkSemaphore> swap_done;
@@ -721,7 +723,35 @@ void make_screen_pipelines(VkFormat format) {
         check(vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gp, nullptr, &screen_pipeline[blend]), "vkCreateGraphicsPipelines");
     }
 }
+void view_images(VkFormat format) {
+    for (VkImage im : swap_images) {
+        VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        v.image = im; v.viewType = VK_IMAGE_VIEW_TYPE_2D; v.format = format; v.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(device, &v, nullptr, &swap_views.emplace_back()), "vkCreateImageView");
+    }
+    make_screen_pipelines(format);
+    swap_stale = false;
+}
+bool resize_flip() {
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (w <= 0 || h <= 0) return false;
+    vkDeviceWaitIdle(device);
+    drop_swapchain();
+    std::string why;
+    if (!flip->resize(u32(w), u32(h), &why)) { log("graphics: Direct3D 12: %s", why.c_str()); return false; }
+    extent = {u32(w), u32(h)};
+    swap_images = flip->images();
+    view_images(FlipD3d12::kFormat);
+    return true;
+}
+bool resize_flip_test(std::string* why) {
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    return flip->resize(u32(std::max(w, 16)), u32(std::max(h, 16)), why);
+}
 bool make_swapchain() {
+    if (flip) return resize_flip();
     VkSurfaceCapabilitiesKHR caps{};
     if (!check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &caps), "surface capabilities")) return false;
     int w = 0, h = 0;
@@ -762,13 +792,7 @@ bool make_swapchain() {
     swap_done.resize(n);
     const VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (auto& s : swap_done) vkCreateSemaphore(device, &si, nullptr, &s);
-    for (VkImage im : swap_images) {
-        VkImageViewCreateInfo v{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        v.image = im; v.viewType = VK_IMAGE_VIEW_TYPE_2D; v.format = pick.format; v.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        check(vkCreateImageView(device, &v, nullptr, &swap_views.emplace_back()), "vkCreateImageView");
-    }
-    make_screen_pipelines(pick.format);
-    swap_stale = false;
+    view_images(pick.format);
     return true;
 }
 
@@ -854,6 +878,7 @@ void present(PerFrame& p, Pass& s, bool last) {
     if (window && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)) {
         for (int tries = 0; tries < 2 && !show; tries++) {
             if (swap_stale && !make_swapchain()) break;
+            if (flip) { image = flip->next(); show = true; break; }
             const VkResult r = vkAcquireNextImageKHR(device, swapchain, 1000000000, s.acquired, VK_NULL_HANDLE, &image);
             if (r == VK_ERROR_OUT_OF_DATE_KHR) { swap_stale = true; continue; }
             if (r == VK_SUBOPTIMAL_KHR) swap_stale = true;
@@ -904,7 +929,7 @@ void present(PerFrame& p, Pass& s, bool last) {
         const VkImage to = swap_images[image];
         barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         compose(c, swap_views[image], extent.width, extent.height, t);
-        barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, flip ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
     vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.times, 1);
     check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
@@ -913,14 +938,16 @@ void present(PerFrame& p, Pass& s, bool last) {
     VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, done{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1; si.pCommandBufferInfos = &ci;
-    if (show) {
+    if (show && !flip) {
         wait.semaphore = s.acquired; wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         done.semaphore = swap_done[image]; done.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         si.waitSemaphoreInfoCount = si.signalSemaphoreInfoCount = 1; si.pWaitSemaphoreInfos = &wait; si.pSignalSemaphoreInfos = &done;
     }
     check(vkQueueSubmit2(queue, 1, &si, s.fence), "vkQueueSubmit2");
     s.used = true;
-    if (show) {
+    if (show && flip) {
+        if (!flip->show(image, s.fence, settings.vsync && !free_running)) swap_stale = true;
+    } else if (show) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &swap_done[image]; pi.swapchainCount = 1; pi.pSwapchains = &swapchain; pi.pImageIndices = &image;
         const VkResult r = vkQueuePresentKHR(queue, &pi);
@@ -1144,6 +1171,16 @@ bool start(SDL_Window* w, std::string* error) {
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = family; qi.queueCount = 1; qi.pQueuePriorities = &one;
     std::vector<const char*> dext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    bool d3d12 = settings.present_d3d12 && window;
+    if (d3d12) {
+        u32 en = 0;
+        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, nullptr);
+        std::vector<VkExtensionProperties> es(en);
+        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, es.data());
+        d3d12 = std::any_of(es.begin(), es.end(), [](auto& x) { return !strcmp(x.extensionName, FlipD3d12::kNeeds); });
+        if (d3d12) dext.push_back(FlipD3d12::kNeeds);
+        else log("graphics: Direct3D 12: the Vulkan driver can't share pictures with it");
+    }
     if (window) dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
     di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
@@ -1151,6 +1188,19 @@ bool start(SDL_Window* w, std::string* error) {
     if (vkCreateDevice(physical_device, &di, nullptr, &device) != VK_SUCCESS) return fail("The graphics card lacks a feature that is needed.");
     volkLoadDevice(device);
     vkGetDeviceQueue(device, family, 0, &queue);
+    if (d3d12) {
+        // Tried out before the surface goes: a window belongs to one of the two.
+        std::string why;
+        vkDestroySurfaceKHR(instance, surface, nullptr);
+        surface = VK_NULL_HANDLE;
+        flip = FlipD3d12::create(window, physical_device, device, &why);
+        if (flip && !resize_flip_test(&why)) flip.reset();
+        if (!flip) {
+            log("graphics: Direct3D 12 can't be used, Vulkan shows the pictures: %s", why.c_str());
+            if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &surface)) return fail("The window can't show Vulkan graphics.");
+        }
+    }
+    log("graphics: shown with %s", shown_with());
     for (int i = 1; i <= int(VertexFormat::Short4); i++) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(physical_device, vertex_format(VertexFormat(i)), &fp);
@@ -1260,6 +1310,7 @@ void shutdown() {
     worker.join();
     for (auto& w : warmers) w.join();
     vkDeviceWaitIdle(device);
+    if (flip) { drop_swapchain(); flip.reset(); }
     if (!cache_path().empty()) {
         if (FILE* out = open_file(cache_path("states.bin"), "wb")) {
             std::fwrite(kStatesMagic, 1, 8, out);
@@ -1302,6 +1353,8 @@ void* frame_alloc(Frame* f, u32 bytes, u32 al, BufferRef* ref) {
     return b.map;
 }
 bool vertex_format_supported(VertexFormat f) { return formats_ok[int(f)]; }
+
+const char* shown_with() { return flip ? "Direct3D 12" : "Vulkan"; }
 
 bool capture(Image* out, Capture what) {
     std::unique_lock l(mutex);

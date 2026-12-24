@@ -9,9 +9,10 @@
 //   --window / --fullscreen      this time only; --size 2560x1440: the window, in pixels
 //   --library FILE               game code built elsewhere (development)
 //   --pictures DIR               the launcher's screens as PNG files, without a window (development)
-//   --control FIFO               commands from a script, see control.cpp (development, not on Windows)
+//   --control FILE               commands from a script, see control.cpp (development)
 // Exit codes: 0 fine, 1 failed, 2 wrong disc, 5 the game stopped with an error.
 #include <SDL3/SDL.h>
+#define SDL_MAIN_HANDLED
 #include <SDL3/SDL_main.h>
 #include <dukebox/app.h>
 #include <dukebox/audio.h>
@@ -25,6 +26,13 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "builder.h"
 #include "launcher.h"
@@ -185,6 +193,7 @@ int run_game(const Args& args, const PortInfo& port, Settings& settings, const f
     SDL_Window* window = SDL_CreateWindow(port.window, std::max(w, 320), std::max(h, 240), SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (full ? SDL_WINDOW_FULLSCREEN : 0));
     if (!window) return failed(std::string("No window: ") + SDL_GetError());
     set_icon(window, port);
+    gpu::settings.present_d3d12 = settings.get("present_with") == "d3d12";
     gpu::settings.validation = args.flag("--validate");
     gpu::settings.cache_dir = str(data / "cache");
     std::error_code ec;
@@ -266,7 +275,16 @@ int run_game(const Args& args, const PortInfo& port, Settings& settings, const f
 
 int main(int argc, char** argv, const PortInfo& port) {
     Args args;
+#ifdef _WIN32
+    // The command line as Unicode; `argv` has lost what the system's code page lacks.
+    if (int n = 0; wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n)) {
+        for (int i = 1; i < n; i++) args.all.push_back(str(fs::path(w[i])));
+        LocalFree(w);
+    }
+#else
     for (int i = 1; i < argc; i++) args.all.push_back(argv[i]);
+#endif
+    SDL_SetMainReady();
     if (args.flag("--version")) { std::printf("%s %s\n", port.title, port.version); return 0; }
     const char* base = SDL_GetBasePath();
     const fs::path program = path_of(base ? base : "./");
@@ -309,9 +327,7 @@ int main(int argc, char** argv, const PortInfo& port) {
     }
 
     if (!rom.empty()) settings.set("disc", str(fs::absolute(path_of(rom))));
-#ifndef _WIN32
-    if (const std::string fifo = args.value("--control"); !fifo.empty()) control(fifo);
-#endif
+    if (const std::string file = args.value("--control"); !file.empty()) control(file);
     LaunchOptions o;
     o.width = std::max(640, settings.get_int("window_w", 1280));
     o.height = std::max(480, settings.get_int("window_h", 720));

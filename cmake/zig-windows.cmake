@@ -3,11 +3,13 @@
 # (from the port's folder: the downloads are looked for in ./build, or in $DUKEBOX_BUILD).
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
+# Kept in the cache: ninja configures again from another folder.
 if(DEFINED ENV{DUKEBOX_BUILD})
-  set(_root "$ENV{DUKEBOX_BUILD}")
+  set(DUKEBOX_DOWNLOADS "$ENV{DUKEBOX_BUILD}" CACHE PATH "what tools/fetch.sh windows made")
 else()
-  set(_root "$ENV{PWD}/build")
+  set(DUKEBOX_DOWNLOADS "$ENV{PWD}/build" CACHE PATH "what tools/fetch.sh windows made")
 endif()
+set(_root "${DUKEBOX_DOWNLOADS}")
 set(ENV{DUKEBOX_BUILD} "${_root}")  # for CMake's own test projects, which run elsewhere
 set(_w "${_root}/zig-win")
 set(CMAKE_C_COMPILER "${_w}/cc")

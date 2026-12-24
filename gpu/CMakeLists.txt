@@ -19,7 +19,7 @@ foreach(s fixed.vert pixel.frag screen.vert screen.frag)
   list(APPEND _headers ${_dir}/${n}.h)
 endforeach()
 
-add_library(duke_gpu STATIC src/d3d8.cpp src/texture.cpp src/texture_pack.cpp src/renderer.cpp ${volk_SOURCE_DIR}/volk.c ${_headers})
+add_library(duke_gpu STATIC src/d3d8.cpp src/texture.cpp src/texture_pack.cpp src/renderer.cpp src/flip_d3d12.cpp ${volk_SOURCE_DIR}/volk.c ${_headers})
 target_include_directories(duke_gpu PUBLIC include PRIVATE ${_dir})
 target_include_directories(duke_gpu SYSTEM PRIVATE ${volk_SOURCE_DIR} ${vma_SOURCE_DIR}/include ${xxhash_SOURCE_DIR})
 target_compile_definitions(duke_gpu PRIVATE VK_NO_PROTOTYPES)

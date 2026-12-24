@@ -229,7 +229,7 @@ std::string Builder::stamp() const {
 
 bool Builder::up_to_date() const {
     std::error_code ec;
-    return fs::exists(library(), ec) && read_text(work_ / (library_name_ + ".stamp")) == stamp();
+    return fs::exists(library(), ec) && read_text(work_ / (std::string(port_.id) + "_game.stamp")) == stamp();
 }
 
 void Builder::build(const std::string& disc, BuildProgress& p) const {
@@ -247,7 +247,7 @@ std::string Builder::build_steps(const std::string& disc_path, BuildProgress& p)
     const fs::path translate = builder_ / (std::string("dukebox-translate") + kExe);
     if (!fs::exists(translate, ec) || !fs::exists(zig, ec))
         return "Part of the program is missing (" + str(builder_) + "). Extract the whole download again.";
-    fs::remove(work_ / (library_name_ + ".stamp"), ec);
+    fs::remove(work_ / (std::string(port_.id) + "_game.stamp"), ec);
     fs::remove(library(), ec);
     for (const fs::path& d : {gen, obj}) {
         fs::remove_all(d, ec);
@@ -356,7 +356,7 @@ std::string Builder::build_steps(const std::string& disc_path, BuildProgress& p)
     if (ec) return "Cannot write " + str(library()) + ": " + ec.message();
     for (const fs::path& d : {gen, obj, cache}) fs::remove_all(d, ec);
     const std::string s = stamp();
-    if (!write_file(work_ / (library_name_ + ".stamp"), s.data(), s.size())) return "Cannot write to " + str(work_) + ".";
+    if (!write_file(work_ / (std::string(port_.id) + "_game.stamp"), s.data(), s.size())) return "Cannot write to " + str(work_) + ".";
     p.fraction = 1.0f;
     return {};
 }

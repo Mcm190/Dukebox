@@ -90,7 +90,7 @@ an argument on the stack, and `duke::ret(c, value, arguments)` returns without c
 
 ## 5. Watch it from outside
 
-`--control FIFO` takes commands from a script: `press A 10`, `shot a.png`, `draws list.txt`, `peek 2219F4 4`, `key F1`. The list is
+`--control FILE` takes commands from a script: `press A 10`, `shot a.png`, `draws list.txt`, `peek 2219F4 4`, `key F1`. The list is
 at the top of [app/src/control.cpp](../app/src/control.cpp).
 
 ## 6. Package it
