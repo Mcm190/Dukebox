@@ -1,5 +1,5 @@
 # Native graphics: Direct3D 8 as the Xbox had it, on Vulkan.
-find_package(SDL3 REQUIRED CONFIG)
+find_package(SDL3 REQUIRED CONFIG GLOBAL)
 find_program(DUKE_GLSLANG NAMES glslangValidator glslang REQUIRED)
 set(VMA_BUILD_DOCUMENTATION OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.309 GIT_SHALLOW ON EXCLUDE_FROM_ALL)
@@ -19,7 +19,7 @@ foreach(s fixed.vert pixel.frag screen.vert screen.frag)
   list(APPEND _headers ${_dir}/${n}.h)
 endforeach()
 
-add_library(duke_gpu STATIC src/d3d8.cpp src/texture.cpp src/renderer.cpp ${volk_SOURCE_DIR}/volk.c ${_headers})
+add_library(duke_gpu STATIC src/d3d8.cpp src/texture.cpp src/texture_pack.cpp src/renderer.cpp ${volk_SOURCE_DIR}/volk.c ${_headers})
 target_include_directories(duke_gpu PUBLIC include PRIVATE ${_dir})
 target_include_directories(duke_gpu SYSTEM PRIVATE ${volk_SOURCE_DIR} ${vma_SOURCE_DIR}/include ${xxhash_SOURCE_DIR})
 target_compile_definitions(duke_gpu PRIVATE VK_NO_PROTOTYPES)

@@ -12,6 +12,7 @@ struct Settings {
     std::atomic<float> volume{1};   // 0 to 1
     std::atomic<bool> muted{false};
     std::atomic<bool> reverb{true};
+    std::atomic<bool> soft_clip{true};  // round off what is too loud instead of cutting it
 };
 extern Settings settings;
 
@@ -24,5 +25,6 @@ void record(std::vector<float>* into);
 
 struct Stats { u32 buffers, playing; float peak; };
 Stats stats();
+std::string describe();  // the buffers, a line each
 
 }  // namespace duke::audio

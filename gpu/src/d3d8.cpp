@@ -47,7 +47,7 @@ struct Layout {
     bool program = false;
 };
 struct Target { TargetDesc desc; u64 signature = 0; u64 checked = ~0ull; };
-struct CachedTexture { u32 id = 0; u64 hash = 0, checked = 0, used = 0; u32 wait = 0; };
+struct CachedTexture { u32 id = 0; u64 hash = 0, checked = 0, used = 0; u32 wait = 0; u64 content = 0; };
 
 struct Device {
     u32 at = 0, scratch = 0, scratch_size = 0;
@@ -208,6 +208,18 @@ u32 attr_bytes(const Layout::Attr& a) {
 // ---- textures ----
 u8 address_mode(u32 m) { return m >= 1 && m <= 5 ? u8(m == 5 ? 3 : m) : 1; }
 
+// What a texture is called in a texture pack: the same wherever in memory it is.
+u64 content_name(const TextureInfo& t, u64 bytes, u64 palette) {
+    const u64 parts[4] = {bytes, palette, t.color, u64(t.width) << 32 | t.height};
+    return XXH3_64bits(parts, sizeof parts);
+}
+void use_replacements() {
+    auto ready = pack_ready();
+    if (ready.empty()) return;
+    std::unordered_map<u32, u64> now;
+    for (auto& [k, e] : textures) now[e.id] = e.content;
+    for (auto& r : ready) if (auto i = now.find(r.id); i != now.end() && i->second == r.hash) frame->uploads.push_back(std::move(r.upload));
+}
 bool bind_texture(int s, TextureRef* out, float* scale) {
     scale[0] = scale[1] = scale[2] = scale[3] = 1;
     const u32 res = d.texture_res[s];
@@ -260,8 +272,10 @@ bool bind_texture(int s, TextureRef* out, float* scale) {
             texture_decode(t, phys(at), pal, &u);
             if (!e.id) e.id = next_texture++;
             u.id = e.id;
+            if (fresh || t.levels > 1) pack_texture(e.id, content_name(t, h, pal_hash), u);  // not what changes all the time, like a film
             frame->uploads.push_back(std::move(u));
             e.hash = h;
+            e.content = content_name(t, h, pal_hash);
             e.wait = 0;
         } else e.wait = std::min(e.wait * 2 + 1, 15u);
         e.checked = d.frames;
@@ -439,11 +453,14 @@ int place_of(const Layout& l, const Source* src, u32 first, u32 last) {
     const Layout::Attr& a = l.a[0];
     if (a.size != 4 || a.type != 2) return kPlaceCentre;
     // Drawn in pixels. A colour or an earlier picture over the whole width covers the wider screen too.
-    float low = 1e9f, high = -1e9f;
+    float low = 1e9f, high = -1e9f, top = 1e9f, bottom = -1e9f;
     for (u32 i = first; i <= last; i++) {
-        const float x = rd_float(src[a.stream].base + size_t(i) * src[a.stream].stride + a.offset);
+        const u8* at = src[a.stream].base + size_t(i) * src[a.stream].stride + a.offset;
+        const float x = rd_float(at), y = rd_float(at + 4);
         low = std::min(low, x); high = std::max(high, x);
+        top = std::min(top, y); bottom = std::max(bottom, y);
     }
+    if (hud_place_box) if (const int p = hud_place_box(low, top, high, bottom); p >= 0) return p;
     if (low > 1 || high < float(t.width) - 1) return kPlaceCentre;
     const u32 tex = d.texture_res[0];
     if (!tex || (!d.ps && (ts(0, tColorOp) & 31) <= 1)) return kPlaceStretch;
@@ -620,6 +637,7 @@ FILE* dump = nullptr;
 
 void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Source* src, const std::vector<u32>& indices, const TransformBlock& x, const PixelBlock& p) {
     std::fprintf(dump, "draw %zu: %zu indices, topology %d, target %X, identity %llX\n", frame->draws.size() - 1, indices.size(), k.topology & 15, current_target.color.addr, (unsigned long long)dr.identity);
+    std::fprintf(dump, "  called from%s\n", callers(nullptr, 12).c_str());
     std::fprintf(dump, "  %s blend %d lighting %d flags %X sources %X texgen %X transforms %X sizes %X; fog %d\n", k.vs[0] ? "screen" : "world", k.vs[1], k.vs[2], k.vs[3], k.vs[4], k.vs[6], k.vs[7], k.vs[8], k.vs[5]);
     if (k.ps[0]) {
         std::fprintf(dump, "  pixel shader, %u combiners, modes %X, inputs %X, final %08X %08X\n", k.ps[47] & 15, k.ps[1], k.ps[50], k.ps[45], k.ps[46]);
@@ -1065,6 +1083,7 @@ FN(swap) {
     copied.clear();
     pipeline_index.clear();
     target_dirty = true;
+    use_replacements();
     forget_old_textures();
     ret(c, 0, 1);
 }
@@ -1136,6 +1155,7 @@ bool install_d3d8(std::string* error) {
     d.stage = symbol("D3D_g_DeferredTextureState");
     d.complex = symbol("D3D_g_ComplexRenderState");
     if (!symbol("Direct3D_CreateDevice") || !d.deferred || !d.stage || !d.complex) { *error = "This program's Direct3D library was not recognised."; return false; }
+    pack_open();
     int n = 0;
     for (auto& e : kEntries) if (const u32 a = symbol(e.name)) { replace(a, e.fn); n++; }
     log("graphics: %d Direct3D functions replaced", n);

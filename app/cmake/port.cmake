@@ -1,0 +1,58 @@
+# duke_add_port(TARGET ID id CONFIG game.toml [ICON icon.png] [ICON_ICO icon.ico] [THEME DIR] SOURCES …)
+# A program ready to run from the build folder: the port, the launcher's fonts and theme, the game's config and, in builder/,
+# what turns a disc into game code. DUKE_ZIG_DIR is the folder of the zig that goes along (tools/fetch.sh).
+set(DUKE_ZIG_DIR "" CACHE PATH "zig for the target system, for builder/")
+set(DUKE_WINLIB_DIR "" CACHE PATH "Windows: runtime libraries made by tools/make_winlibs.py, for builder/winlib")
+function(duke_add_port target)
+  cmake_parse_arguments(P "" "ID;CONFIG;ICON;ICON_ICO;THEME" "SOURCES" ${ARGN})
+  add_executable(${target} ${P_SOURCES})
+  target_link_libraries(${target} PRIVATE duke_app)
+  if(WIN32)
+    set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE ON)
+    if(P_ICON_ICO)
+      get_filename_component(_ico ${P_ICON_ICO} ABSOLUTE)
+      file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc "1 ICON \"${_ico}\"\n")
+      target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc)
+    endif()
+  endif()
+  if(P_ICON)  # as `duke_port_icon` and `duke_port_icon_size`
+    file(READ ${P_ICON} _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${target}_icon.cpp CONTENT "extern const unsigned char duke_port_icon[] = {${_bytes}};\nextern const unsigned duke_port_icon_size = sizeof duke_port_icon;\n")
+    target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${target}_icon.cpp)
+  endif()
+  get_filename_component(_config ${P_CONFIG} ABSOLUTE)
+  set(_out $<TARGET_FILE_DIR:${target}>)
+  set(_theme)
+  if(P_THEME)
+    get_filename_component(_t ${P_THEME} ABSOLUTE)
+    set(_theme COMMAND ${CMAKE_COMMAND} -E copy_directory ${_t} ${_out}/ui)
+  endif()
+  # Changes with the translator's sources, so that the game code is built again even within one version of the port.
+  file(GLOB _sources CONFIGURE_DEPENDS ${DUKE_ROOT}/translator/src/*)
+  set(_all)
+  foreach(f IN LISTS _sources)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${f})
+    file(SHA256 ${f} _h)
+    string(APPEND _all ${_h})
+  endforeach()
+  string(SHA256 _id "${_all}")
+  file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/translator.id CONTENT "${_id}\n")
+  add_custom_target(${target}_files ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${DUKE_FONTS} ${_out}/ui/fonts
+    ${_theme}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_config} ${_out}/${P_ID}.toml
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${DUKE_ROOT}/runtime/include ${_out}/builder/include
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:dukebox-translate> ${CMAKE_CURRENT_BINARY_DIR}/translator.id ${_out}/builder/
+    COMMENT "Files of ${target}" VERBATIM)
+  add_dependencies(${target}_files ${target} dukebox-translate)
+  if(WIN32)
+    add_custom_command(TARGET ${target}_files POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:SDL3::SDL3> ${_out}/)
+  endif()
+  if(DUKE_ZIG_DIR)
+    add_custom_command(TARGET ${target}_files POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${DUKE_ZIG_DIR} ${_out}/builder/zig)
+  endif()
+  if(WIN32 AND DUKE_WINLIB_DIR)
+    add_custom_command(TARGET ${target}_files POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${DUKE_WINLIB_DIR} ${_out}/builder/winlib)
+  endif()
+endfunction()

@@ -1,0 +1,42 @@
+# The player's side of a port: launcher, menu, settings, building the game code, main loop.
+# FreeType is fetched at a pinned tag and the fonts are downloaded and checked. Licences: THIRD_PARTY_NOTICES.md.
+find_package(SDL3 REQUIRED CONFIG GLOBAL)
+function(_duke_freetype)
+  set(BUILD_SHARED_LIBS OFF)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  foreach(o ZLIB BZIP2 PNG HARFBUZZ BROTLI)  # plain TrueType files need none of them
+    set(FT_DISABLE_${o} ON)
+  endforeach()
+  set(SKIP_INSTALL_ALL ON)
+  FetchContent_Declare(duke_freetype GIT_REPOSITORY https://github.com/freetype/freetype.git GIT_TAG VER-2-14-3 GIT_SHALLOW ON EXCLUDE_FROM_ALL)
+  FetchContent_MakeAvailable(duke_freetype)
+  target_compile_options(freetype PRIVATE -w)
+endfunction()
+_duke_freetype()
+
+# Inter 4.1 (SIL OFL 1.1), three of its files.
+set(DUKE_FONTS ${CMAKE_BINARY_DIR}/duke_fonts CACHE INTERNAL "")
+if(NOT EXISTS ${DUKE_FONTS}/Inter-LICENSE.txt)
+  set(_zip ${CMAKE_BINARY_DIR}/_deps/Inter-4.1.zip)
+  file(DOWNLOAD https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip ${_zip} TLS_VERIFY ON
+       EXPECTED_HASH SHA256=9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e)
+  file(ARCHIVE_EXTRACT INPUT ${_zip} DESTINATION ${CMAKE_BINARY_DIR}/_deps/inter PATTERNS extras/ttf/Inter-*.ttf LICENSE.txt)
+  file(MAKE_DIRECTORY ${DUKE_FONTS})
+  foreach(f Regular SemiBold Bold)
+    file(COPY_FILE ${CMAKE_BINARY_DIR}/_deps/inter/extras/ttf/Inter-${f}.ttf ${DUKE_FONTS}/Inter-${f}.ttf)
+  endforeach()
+  file(COPY_FILE ${CMAKE_BINARY_DIR}/_deps/inter/LICENSE.txt ${DUKE_FONTS}/Inter-LICENSE.txt)
+endif()
+
+add_library(duke_app STATIC src/main.cpp src/builder.cpp src/canvas.cpp src/control.cpp src/disc_check.cpp src/launcher.cpp src/menu.cpp src/options.cpp src/overlay.cpp src/settings.cpp src/ui.cpp)
+target_include_directories(duke_app PUBLIC include PRIVATE src)
+target_include_directories(duke_app SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/tomlplusplus/include)
+target_compile_definitions(duke_app PRIVATE DUKEBOX_VERSION="${dukebox_VERSION}")
+target_compile_options(duke_app PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+target_link_libraries(duke_app PUBLIC duke_gpu duke_audio duke_input PRIVATE freetype)
+if(NOT WIN32)
+  target_link_libraries(duke_app PRIVATE ${CMAKE_DL_LIBS})
+endif()
+set(DUKE_ROOT ${PROJECT_SOURCE_DIR} CACHE INTERNAL "")
+set(DUKE_APP_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "")
+include(cmake/port.cmake)

@@ -280,7 +280,8 @@ void mix(float* out, int n) {
         for (int i = 0; i < k * 2; i++) {
             float x = out[i] * master;
             peak = std::max(peak * 0.99995f, std::abs(x));
-            if (std::abs(x) > 0.8f) x = std::copysign(0.8f + 0.2f * std::tanh((std::abs(x) - 0.8f) * 5), x);  // round off what would clip
+            if (!settings.soft_clip) x = std::clamp(x, -1.0f, 1.0f);
+            else if (std::abs(x) > 0.8f) x = std::copysign(0.8f + 0.2f * std::tanh((std::abs(x) - 0.8f) * 5), x);  // round off what would clip
             out[i] = x;
         }
         if (recording) recording->insert(recording->end(), out, out + k * 2);
@@ -534,6 +535,24 @@ Stats stats() {
     Stats s{u32(voices.size()), 0, peak};
     for (auto& [a, v] : voices) s.playing += v.playing;
     return s;
+}
+
+std::string describe() {
+    std::lock_guard l(mutex);
+    std::string out;
+    for (auto& [a, v] : voices) {
+        if (!v.bytes) continue;
+        int loudest = 0;
+        for (u32 i = 0; !v.adpcm() && v.bits == 16 && i + 1 < v.bytes; i += 2) loudest = std::max(loudest, std::abs(int(rd<s16>(kContig + v.data + i))));
+        char b[256];
+        std::snprintf(b, sizeof b, "%06X %s%s %s %u Hz x%u %u bits, %u bytes at %X, loop %u+%u, at %.0f, volume %.0f - %.0f, bins", a, v.playing ? "plays" : "still", v.looping ? " looped" : "", v.adpcm() ? "adpcm" : "pcm", v.rate, v.channels, v.bits, v.bytes, v.data, v.loop_start, v.loop_length, v.pos, double(v.volume), double(v.headroom));
+        out += b;
+        for (int i = 0; i < v.bin_count; i++) { std::snprintf(b, sizeof b, " %u:%.0f", v.bins[i].bin, double(v.bins[i].volume)); out += b; }
+        if (v.spatial) { std::snprintf(b, sizeof b, ", in space at %.1f %.1f %.1f", double(v.position.x), double(v.position.y), double(v.position.z)); out += b; }
+        std::snprintf(b, sizeof b, ", loudest %d\n", loudest);
+        out += b;
+    }
+    return out;
 }
 
 }  // namespace duke::audio

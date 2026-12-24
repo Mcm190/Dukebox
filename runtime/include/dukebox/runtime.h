@@ -14,10 +14,13 @@ namespace duke {
 
 // ---- log ----
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void log_to(const std::string& file);  // as well as to the console
 // Ends the program with a message for the player; writes a guest stack trace to the log first.
 [[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 extern std::function<void(const std::string&)> on_fatal;
 extern bool trace_kernel;
+
+std::string callers(const DukeCtx* c, u32 most);  // the guest functions being called, innermost first, as return addresses; null: of the running thread
 
 // ---- guest memory ----
 constexpr u32 kRam = 128u << 20;        // a retail console has 64 MB; the rest is headroom, as on a debug console
@@ -103,6 +106,8 @@ struct Disc {
 };
 // An .iso (game partition only, or a full disc image) or a folder with the disc's files.
 std::unique_ptr<Disc> open_disc(const std::string& path, std::string* error);
+// The disc with the files in `folders`, laid out as on the disc, in place of its own; the first folder wins.
+std::unique_ptr<Disc> add_mods(std::unique_ptr<Disc> base, const std::vector<std::string>& folders, std::vector<std::string>* replaced);
 void set_disc(std::unique_ptr<Disc> d);
 void set_hdd(const std::string& dir);  // where the console's hard disk lives on this PC
 void fs_link(const std::string& name, const std::string& target);  // "\??\T:" -> "\Device\Harddisk0\..."

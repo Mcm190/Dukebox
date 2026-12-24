@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <unordered_map>
 #ifdef _WIN32
@@ -30,21 +31,33 @@ static std::unordered_map<u32, Hook> hooks, probes;
 static std::unordered_map<u32, DukeFn> originals;
 static std::vector<u32> hookable;
 
+static std::FILE* log_file = nullptr;
+void log_to(const std::string& file) {
+#ifdef _WIN32
+    log_file = _wfopen(std::filesystem::path(reinterpret_cast<const char8_t*>(file.c_str())).c_str(), L"wb");
+#else
+    log_file = std::fopen(file.c_str(), "wb");
+#endif
+}
 void log(const char* f, ...) {
-    va_list v;
-    va_start(v, f);
-    std::vfprintf(stderr, f, v);
-    va_end(v);
-    std::fputc('\n', stderr);
+    for (std::FILE* to : {stderr, log_file}) {
+        if (!to) continue;
+        va_list v;
+        va_start(v, f);
+        std::vfprintf(to, f, v);
+        va_end(v);
+        std::fputc('\n', to);
+        std::fflush(to);
+    }
 }
 
-static void trace_stack(DukeCtx* c) {
-    if (!c) return;
-    log("guest registers: eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X", c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
+std::string callers(const DukeCtx* c, u32 most) {
+    if (!c && current()) c = &current()->c;
+    if (!c) return {};
     // Return addresses are what the stack holds that points behind a call.
-    u32 sp = c->r[DUKE_ESP] & ~3u, shown = 0;
-    std::string s = "guest stack:";
-    for (u32 i = 0; i < 1024 && shown < 24 && u64(sp) + i * 4 + 4 < kRam && sp >= 0x10000; i++) {
+    const u32 sp = c->r[DUKE_ESP] & ~3u;
+    std::string s;
+    for (u32 i = 0, shown = 0; i < 1024 && shown < most && u64(sp) + i * 4 + 4 < kRam && sp >= 0x10000; i++) {
         const u32 v = r32(sp + i * 4);
         if (v <= image_lo + 8 || v >= image_hi) continue;
         const u8* p = ptr(v);
@@ -55,7 +68,12 @@ static void trace_stack(DukeCtx* c) {
             shown++;
         }
     }
-    log("%s", s.c_str());
+    return s;
+}
+static void trace_stack(DukeCtx* c) {
+    if (!c) return;
+    log("guest registers: eax=%08X ecx=%08X edx=%08X ebx=%08X esp=%08X ebp=%08X esi=%08X edi=%08X", c->r[0], c->r[1], c->r[2], c->r[3], c->r[4], c->r[5], c->r[6], c->r[7]);
+    log("guest stack:%s", callers(c, 24).c_str());
 }
 
 void fatal(const char* f, ...) {

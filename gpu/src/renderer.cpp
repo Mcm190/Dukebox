@@ -34,6 +34,7 @@ namespace duke::gpu {
 Settings settings;
 std::atomic<float> picture_shape{4.0f / 3};
 int hud_place = -1;
+int (*hud_place_box)(float, float, float, float) = nullptr;
 
 namespace {
 constexpr int kFrames = 3;

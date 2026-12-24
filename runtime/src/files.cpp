@@ -136,7 +136,43 @@ struct FolderDisc : Disc {
     }
 };
 
+// A disc with files of the player's in place of some of its own.
+struct ModDisc : Disc {
+    static constexpr u64 kMod = 1ull << 63;
+    std::unique_ptr<Disc> base;
+    FolderDisc mods;
+    size_t read(u64 off, void* to, size_t n) override { return off & kMod ? mods.read(off & ~kMod, to, n) : base->read(off, to, n); }
+    static void lay(const Entry& from, Entry* into, std::vector<std::string>* done, const std::string& at) {
+        for (const Entry& e : from.children) {
+            auto it = std::find_if(into->children.begin(), into->children.end(), [&](auto& c) { return same(c.name, e.name); });
+            if (e.dir) {
+                if (it != into->children.end() && !it->dir) continue;
+                if (it == into->children.end()) { into->children.push_back({e.name, 0, 0, true, {}}); it = into->children.end() - 1; }
+                lay(e, &*it, done, at + e.name + "/");
+                continue;
+            }
+            if (it != into->children.end() && it->dir) continue;
+            if (it == into->children.end()) { into->children.push_back({e.name}); it = into->children.end() - 1; }
+            it->size = e.size;
+            it->offset = e.offset | kMod;
+            done->push_back(at + e.name);
+        }
+    }
+};
+
 }  // namespace
+
+std::unique_ptr<Disc> add_mods(std::unique_ptr<Disc> base, const std::vector<std::string>& folders, std::vector<std::string>* replaced) {
+    auto d = std::make_unique<ModDisc>();
+    d->root = base->root;
+    d->base = std::move(base);
+    for (auto f = folders.rbegin(); f != folders.rend(); ++f) {  // the first one is laid last, so it wins
+        Disc::Entry top;
+        d->mods.walk(u8p(*f), &top);
+        ModDisc::lay(top, &d->root, replaced, "");
+    }
+    return d;
+}
 
 std::unique_ptr<Disc> open_disc(const std::string& path, std::string* error) {
     std::error_code ec;

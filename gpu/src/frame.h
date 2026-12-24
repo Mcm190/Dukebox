@@ -151,4 +151,10 @@ u32 format_bits(u32 color);           // per pixel
 bool format_is_depth(u32 color);
 bool texture_decode(const TextureInfo& t, const u8* memory, const u32* palette, Upload* out);
 
+// ---- texture_pack.cpp ----
+struct Replacement { u32 id; u64 hash; Upload upload; };
+void pack_open();
+void pack_texture(u32 id, u64 hash, const Upload& u);  // a texture with this content is about to be used
+std::vector<Replacement> pack_ready();                 // read since the last call
+
 }  // namespace duke::gpu
