@@ -30,6 +30,9 @@ struct Image { int width = 0, height = 0; std::vector<u8> rgba; };
 bool capture(Image* out);
 bool write_png(const std::string& path, const Image& image);
 
+// Writes what the game draws in its next frame to a text file, a paragraph per draw.
+void dump_draws(const std::string& path);
+
 struct Stats { u64 frames; u32 draws, vertices, textures, pipelines; float cpu_ms, gpu_ms; };
 Stats stats();
 // Runs on the guest thread each time the game shows a frame.

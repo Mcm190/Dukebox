@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 
 #include "dukebox/gpu.h"
@@ -423,6 +425,9 @@ u32 stage_word(int s, Stage op, bool alpha) {
     return w;
 }
 
+extern FILE* dump;
+void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Source* src, const std::vector<u32>& indices, const TransformBlock& x, const PixelBlock& p);
+
 void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& indices, int topology, u64 identity) {
     if (indices.empty() || topology < 0 || !d.rt) return;
     if (l.program) { once("a vertex program is used: not translated yet, its draws are missing"); return; }
@@ -580,9 +585,54 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
     dr.identity = identity;
     frame->commands.push_back({Command::Draw, u32(frame->draws.size())});
     frame->draws.push_back(dr);
+    if (dump) dump_draw(dr, k, l, src, indices, x, p);
     target_written(current_target.color);
     if (ds.write) target_written(current_target.depth);
     (void)prim;
+}
+
+// ---- the draw list as text ----
+std::mutex dump_lock;
+std::string dump_wanted;
+FILE* dump = nullptr;
+
+void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Source* src, const std::vector<u32>& indices, const TransformBlock& x, const PixelBlock& p) {
+    std::fprintf(dump, "draw %zu: %zu indices, topology %d, target %X, identity %llX\n", frame->draws.size() - 1, indices.size(), k.topology & 15, current_target.color.addr, (unsigned long long)dr.identity);
+    std::fprintf(dump, "  %s blend %d lighting %d flags %X sources %X texgen %X transforms %X sizes %X; fog %d\n", k.vs[0] ? "screen" : "world", k.vs[1], k.vs[2], k.vs[3], k.vs[4], k.vs[6], k.vs[7], k.vs[8], k.vs[5]);
+    if (k.ps[0]) {
+        std::fprintf(dump, "  pixel shader, %u combiners, modes %X, inputs %X, final %08X %08X\n", k.ps[47] & 15, k.ps[1], k.ps[50], k.ps[45], k.ps[46]);
+        for (u32 i = 0; i < (k.ps[47] & 15); i++) std::fprintf(dump, "    rgb %08X -> %05X  alpha %08X -> %05X  c0 %.2f %.2f %.2f %.2f  c1 %.2f %.2f %.2f %.2f\n", k.ps[13 + i], k.ps[21 + i], k.ps[29 + i], k.ps[37 + i], p.c0[i][0], p.c0[i][1], p.c0[i][2], p.c0[i][3], p.c1[i][0], p.c1[i][1], p.c1[i][2], p.c1[i][3]);
+    } else {
+        for (int s = 0; s < 4 && (k.ps[5 + s] & 31) > 1; s++) {
+            const u32 a = k.ps[5 + s], b = k.ps[9 + s];
+            std::fprintf(dump, "  stage %d: color op %u (%u %u %u), alpha op %u (%u %u %u)\n", s, a & 31, a >> 5 & 63, a >> 11 & 63, a >> 17 & 63, b & 31, b >> 5 & 63, b >> 11 & 63, b >> 17 & 63);
+        }
+        std::fprintf(dump, "  factor %.2f %.2f %.2f %.2f\n", p.factor[0], p.factor[1], p.factor[2], p.factor[3]);
+    }
+    for (int s = 0; s < 4; s++) if (dr.texture[s].kind) std::fprintf(dump, "  texture %d: %s %X, %d sides, format %X size %X at %X\n", s, dr.texture[s].kind == TextureRef::Target ? "target" : "id", dr.texture[s].id, dr.texture[s].dims, r32(d.texture_res[s] + 12), r32(d.texture_res[s] + 16), r32(d.texture_res[s] + 4));
+    std::fprintf(dump, "  mix %d (%X %X %X), alpha test %u ref %.0f, colour mask %X, z %d%d func %d, stencil %d, cull %d, scissor %d %d %d %d\n", k.blend, k.blend_src, k.blend_dst, k.blend_op, k.ps[2], p.misc[0], k.color_mask, dr.ds.test, dr.ds.write, dr.ds.func, dr.ds.stencil, dr.ds.cull, dr.scissor[0], dr.scissor[1], dr.scissor[2], dr.scissor[3]);
+    if (l.program) std::fprintf(dump, "  vertex program\n");
+    float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
+    const Layout::Attr& a = l.a[0];
+    if (a.type == 2 && a.stream < 16 && src[a.stream].base) {
+        for (u32 i : indices) {
+            float v[4] = {0, 0, 0, 1};
+            memcpy(v, src[a.stream].base + size_t(i) * src[a.stream].stride + a.offset, std::min(a.size, 4u) * 4);
+            float s[2] = {v[0], v[1]};
+            if (!k.vs[0]) {
+                float o[4];
+                for (int j = 0; j < 4; j++) o[j] = v[0] * x.clip.m[j] + v[1] * x.clip.m[4 + j] + v[2] * x.clip.m[8 + j] + x.clip.m[12 + j];
+                s[0] = (o[0] / o[3] + 1) / 2 * current_target.color.width; s[1] = (o[1] / o[3] + 1) / 2 * current_target.color.height;
+            }
+            for (int j = 0; j < 2; j++) { low[j] = std::min(low[j], s[j]); high[j] = std::max(high[j], s[j]); }
+        }
+        std::fprintf(dump, "  from %.1f %.1f to %.1f %.1f\n", low[0], low[1], high[0], high[1]);
+    }
+    for (int i : {3, 4}) if (const Layout::Attr& c = l.a[i]; c.size && c.stream < 16 && src[c.stream].base && c.type == 0) {
+        u32 v; memcpy(&v, src[c.stream].base + size_t(indices[0]) * src[c.stream].stride + c.offset, 4);
+        std::fprintf(dump, "  %s %08X\n", i == 3 ? "diffuse" : "specular", v);
+    }
+    if (k.vs[2]) std::fprintf(dump, "  material diffuse %.2f %.2f %.2f %.2f ambient %.2f %.2f %.2f emissive %.2f %.2f %.2f, %zu lights, ambient %08X\n", d.material.diffuse[0], d.material.diffuse[1], d.material.diffuse[2], d.material.diffuse[3], d.material.ambient[0], d.material.ambient[1], d.material.ambient[2], d.material.emissive[0], d.material.emissive[1], d.material.emissive[2], d.lights_on.size(), rs(dAmbient));
 }
 
 // The vertex buffers in force, as draw() wants them.
@@ -987,6 +1037,8 @@ FN(swap) {
     if (on_frame) on_frame(c, d.frames);
     frame_submit(frame);
     frame = frame_begin();
+    if (dump) { std::fclose(dump); dump = nullptr; }
+    if (std::lock_guard l(dump_lock); !dump_wanted.empty()) { dump = std::fopen(dump_wanted.c_str(), "w"); dump_wanted.clear(); }
     copied.clear();
     pipeline_index.clear();
     target_dirty = true;
@@ -1052,6 +1104,8 @@ const Entry kEntries[] = {
     {"D3DDevice_SetTile", nothing<2>}, {"D3DDevice_SetShaderConstantMode", nothing<1>},
 };
 }  // namespace
+
+void dump_draws(const std::string& path) { std::lock_guard l(dump_lock); dump_wanted = path; }
 
 bool install_d3d8(std::string* error) {
     d.deferred = symbol("D3D_g_DeferredRenderState");

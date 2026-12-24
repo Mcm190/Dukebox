@@ -66,12 +66,20 @@ vec4 coordinate(uint i, vec3 eye, vec3 n) {
     return c;
 }
 
+float fog_factor(float d) {
+    if ((FLAGS & 32u) != 0u) return a_specular.a;
+    if (FOG == 3u) return clamp((li.fog.y - d) / (li.fog.y - li.fog.x), 0.0, 1.0);
+    if (FOG == 1u) return exp(-d * li.fog.z);
+    if (FOG == 2u) return exp(-d * d * li.fog.z * li.fog.z);
+    return 1.0;
+}
+
 void main() {
     Varyings v;
     const vec4 p = fix_w(a_pos, 0);
     if (SCREEN != 0u) {
         v.v0 = a_diffuse; v.v1 = a_specular;
-        v.fog = FOG != 0u ? a_specular.a : 1.0;
+        v.fog = fog_factor(a_specular.a);  // the console passes the specular alpha on as the distance
         v.t0 = coordinate(0, vec3(0), vec3(0)); v.t1 = coordinate(1, vec3(0), vec3(0));
         v.t2 = coordinate(2, vec3(0), vec3(0)); v.t3 = coordinate(3, vec3(0), vec3(0));
         finish(from_screen(p.xyz, a_pos.w == 0.0 ? 1.0 : 1.0 / a_pos.w), v);
@@ -132,12 +140,7 @@ void main() {
         v.v0 = a_diffuse;
         v.v1 = a_specular;
     }
-    const float d = (FLAGS & 16u) != 0u ? length(eye) : abs(eye.z);
-    if ((FLAGS & 32u) != 0u) v.fog = a_specular.a;
-    else if (FOG == 3u) v.fog = clamp((li.fog.y - d) / (li.fog.y - li.fog.x), 0.0, 1.0);
-    else if (FOG == 1u) v.fog = exp(-d * li.fog.z);
-    else if (FOG == 2u) v.fog = exp(-d * d * li.fog.z * li.fog.z);
-    else v.fog = 1.0;
+    v.fog = fog_factor((FLAGS & 16u) != 0u ? length(eye) : abs(eye.z));
     v.t0 = coordinate(0, eye, n); v.t1 = coordinate(1, eye, n); v.t2 = coordinate(2, eye, n); v.t3 = coordinate(3, eye, n);
     finish(xf.clip * (BLEND == 0u ? pos : vec4(eye, 1.0)), v);
 }
