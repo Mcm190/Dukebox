@@ -117,10 +117,12 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool read_back =
     return b;
 }
 void drop(Buffer& b) { if (b.buffer) vmaDestroyBuffer(vma, b.buffer, b.memory); b = {}; }
-void grow(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
-    if (b.size >= size) return;
+// True when it is another buffer now. Comparing handles can't tell: a driver may give the freed one out again.
+bool grow(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
+    if (b.size >= size) return false;
     drop(b);
     b = make_buffer(std::max<VkDeviceSize>(size + size / 2, 1 << 20), usage);
+    return true;
 }
 
 void barrier(VkCommandBuffer c, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
@@ -526,9 +528,7 @@ void record(PerFrame& p) {
     r.xf_step = align(sizeof(TransformBlock), ua); r.li_step = align(sizeof(LightBlock), ua); r.px_step = align(sizeof(PixelBlock), ua);
     r.li_at = r.xf_step * f.transforms.size();
     r.px_at = r.li_at + r.li_step * f.lights.size();
-    const VkBuffer before = p.uniforms.buffer;
-    grow(p.uniforms, r.px_at + r.px_step * f.pixels.size() + 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-    if (p.uniforms.buffer != before) {
+    if (grow(p.uniforms, r.px_at + r.px_step * f.pixels.size() + 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
         const VkDescriptorBufferInfo bi[3] = {{p.uniforms.buffer, 0, sizeof(TransformBlock)}, {p.uniforms.buffer, 0, sizeof(LightBlock)}, {p.uniforms.buffer, 0, sizeof(PixelBlock)}};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = p.set; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
