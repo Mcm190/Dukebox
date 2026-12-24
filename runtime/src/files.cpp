@@ -349,6 +349,8 @@ u32 file_open(const std::string& name, u32, u32 disposition, u32 options, std::s
         if (split(p.rest).size() <= 1) { fs::create_directories(f->host, ec); f->dir = true; *out = f; *info = 1; return 0; }  // a partition's root always exists
         return fs::exists(f->host.parent_path(), ec) ? kStatusObjectNameNotFound : kStatusPathNotFound;
     }
+    // As on the console, nothing makes a missing parent directory; games tell from the error that they have no save yet.
+    if (!exists && split(p.rest).size() > 1 && !fs::is_directory(f->host.parent_path(), ec)) return kStatusPathNotFound;
     if (exists && want_dir && !is_dir) return kStatusNotADirectory;
     if (exists && want_file && is_dir) return kStatusIsADirectory;
     if (want_dir || is_dir) {

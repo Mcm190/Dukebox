@@ -60,7 +60,15 @@ int main(int argc, char** argv) {
         }
     }).detach();
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    u64 shown = 0;
+    auto second = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() < until) {
+        if (std::chrono::steady_clock::now() - second > std::chrono::seconds(1)) {
+            second += std::chrono::seconds(1);
+            const auto t = duke::gpu::stats();
+            duke::log("%llu frames/s, frame %llu: %u draws, %u vertices, %.2f + %.2f ms", (unsigned long long)(t.frames - shown), (unsigned long long)t.frames, t.draws, t.vertices, t.cpu_ms, t.gpu_ms);
+            shown = t.frames;
+        }
         SDL_Event ev;
         while (window && SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT) std::_Exit(0);

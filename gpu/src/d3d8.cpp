@@ -70,7 +70,7 @@ struct Device {
     u32 back[2] = {}, depth = 0;               // surfaces made with the device
     u32 rt = 0, ds = 0;
     u32 fence = 1;
-    u64 frames = 0, vblank = 0;
+    u64 frames = 0;
     std::vector<float> constants = std::vector<float>(192 * 4);
 } d;
 
@@ -973,13 +973,8 @@ FN(end_push) {
 FN(make_space) { once("the library wants room for commands: some function is not replaced"); ret(c, d.scratch, 0); }
 
 constexpr u64 kVblank = 16683333;  // 59.94 Hz
-void wait_vblank() {
-    const u64 now = now_ns();
-    u64 next = d.vblank + kVblank;
-    if (next <= now) next = now + kVblank - (now - d.vblank) % kVblank;
-    d.vblank = next;
-    sleep_until(next);
-}
+// The blank is a clock that every thread sees, not a step each waiter takes: games wait for it from several at once.
+void wait_vblank() { sleep_until((now_ns() / kVblank + 1) * kVblank); }
 FN(block_until_vblank) { wait_vblank(); ret(c, 0, 0); }
 
 FN(swap) {
