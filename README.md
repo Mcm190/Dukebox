@@ -1,6 +1,6 @@
 # Dukebox
 
-**Turn original Xbox games into native PC programs.**
+**Turn original Xbox games into native PC programs.** 
 
 Dukebox is a static recompilation toolchain. It translates a game's x86 code to C ahead of time, compiles that for the
 player's own processor, and answers the game's calls into the Xbox's libraries with native code: Direct3D 8 on Vulkan,
