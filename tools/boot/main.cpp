@@ -1,5 +1,5 @@
 // dukebox-boot: runs a translated game library with nothing around it. For bringing up a new game.
-//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast] [--window] [--scale N] [--shots DIR EVERY] [--validate]
+//   dukebox-boot GAME_LIBRARY DISC XBE_NAME [--trace] [--seconds N] [--fast] [--window] [--scale N] [--shots DIR EVERY] [--validate] [--watch ADDRESS]...
 #include <dlfcn.h>
 #include <SDL3/SDL.h>
 #include <dukebox/audio.h>
@@ -17,11 +17,13 @@ int main(int argc, char** argv) {
     int seconds = 10, every = 60;
     bool windowed = false;
     std::string shots;
+    std::vector<u32> watch;
     for (int i = 4; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "--trace") duke::trace_kernel = true;
         if (a == "--fast") duke::fast_clock = true;
         if (a == "--seconds") seconds = std::atoi(argv[++i]);
+        if (a == "--watch") watch.push_back(u32(std::strtoul(argv[++i], nullptr, 16)));
         if (a == "--window") windowed = true;
         if (a == "--validate") duke::gpu::settings.validation = true;
         if (a == "--scale") duke::gpu::settings.render_scale = float(std::atof(argv[++i]));
@@ -66,8 +68,15 @@ int main(int argc, char** argv) {
         if (std::chrono::steady_clock::now() - second > std::chrono::seconds(1)) {
             second += std::chrono::seconds(1);
             const auto t = duke::gpu::stats();
-            duke::log("%llu frames/s, frame %llu: %u draws, %u vertices, %.2f + %.2f ms", (unsigned long long)(t.frames - shown), (unsigned long long)t.frames, t.draws, t.vertices, t.cpu_ms, t.gpu_ms);
+            duke::log("%llu frames/s, frame %llu: %u draws, %u vertices, %.2f + %.2f ms, %u MB", (unsigned long long)(t.frames - shown), (unsigned long long)t.frames, t.draws, t.vertices, t.cpu_ms, t.gpu_ms, duke::pages_used() >> 20);
             shown = t.frames;
+            std::string w;
+            for (u32 at : watch) {
+                char b[64];
+                std::snprintf(b, sizeof b, "  %X: %08X %g", at, duke::r32(at), double(duke::rd<float>(at)));
+                w += b;
+            }
+            if (!w.empty()) duke::log("%s", w.c_str());
         }
         SDL_Event ev;
         while (window && SDL_PollEvent(&ev)) {

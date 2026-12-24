@@ -62,13 +62,12 @@ std::string ansi(u32 s) {  // ANSI_STRING*
     if (!s || !r32(s + 4)) return "";
     return std::string(reinterpret_cast<char*>(ptr(r32(s + 4))), rd<u16>(s));
 }
-std::string object_name(u32 attributes) {
-    const u32 root = r32(attributes);
-    std::string n = ansi(r32(attributes + 4));
+std::string rooted(u32 root, const std::string& n) {
     if (root == 0xFFFFFFFD) return "\\??\\" + n;
     if (Handle* h = get(root); h && h->file) return h->file->path + "\\" + n;
     return n;
 }
+std::string object_name(u32 attributes) { return rooted(r32(attributes), ansi(r32(attributes + 4))); }
 void iosb(u32 p, u32 status, u32 info) { if (p) { w32(p, status); w32(p + 4, info); } }
 
 // What every finished read or write tells the caller.
@@ -463,7 +462,7 @@ const std::unordered_map<u32, Export> exports = {
         u32 s = 0;
         switch (a[4]) {
         case 4: break;
-        case 10: s = h->file->rename_to(ansi(a[2] + 8)); break;
+        case 10: s = h->file->rename_to(rooted(r32(a[2] + 4), ansi(a[2] + 8))); if (trace_kernel) log("rename to %s -> %08X", ansi(a[2] + 8).c_str(), s); break;
         case 13: h->file->delete_on_close = rd<u8>(a[2]); break;
         case 14: h->file->pos = rd<u64>(a[2]); break;
         case 19: break;

@@ -4,6 +4,7 @@
 #pragma once
 #include <dukebox/runtime.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -41,6 +42,8 @@ struct Thread {
     std::condition_variable cv;
     bool go = false;
     std::thread host;
+    void* way_out[5] = {};           // back to the host thread's start
+    std::atomic<bool> gone{false};
 };
 
 Thread* current();

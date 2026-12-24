@@ -79,7 +79,14 @@ u32 pages_alloc(u32 bytes, u32 align, u32 lowest, u32 highest, bool top_down) {
         for (u32 p = (lowest + align - 1) / align * align; p + n <= end; p += align)
             if (fits(p, &bad)) { std::fill_n(&page_owner[p], n, p + 1); return p << 12; }
     }
+    static u32 last = 0;
+    if (bytes != last) log("memory: no room for %u bytes", last = bytes);
     return 0;
+}
+
+u32 pages_used() {
+    std::lock_guard l(page_lock);
+    return u32(std::count_if(page_owner.begin(), page_owner.end(), [](u32 o) { return o != 0; })) << 12;
 }
 
 u32 pages_size(u32 addr) {

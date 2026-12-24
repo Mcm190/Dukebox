@@ -35,6 +35,7 @@ inline void w32(u32 a, u32 v) { wr<u32>(a, v); }
 u32 pages_alloc(u32 bytes, u32 align, u32 lowest, u32 highest, bool top_down);  // physical address, 0 when full
 void pages_free(u32 addr);
 u32 pages_size(u32 addr);
+u32 pages_used();  // bytes
 u32 pool_alloc(u32 bytes);
 void pool_free(u32 addr);
 u32 pool_size(u32 addr);

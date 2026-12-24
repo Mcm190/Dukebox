@@ -23,7 +23,7 @@ u64 system_time() {
 // ---- state ----
 static std::mutex m;                 // guards the baton and everything other host threads touch
 static std::condition_variable idle_cv, end_cv;
-static std::vector<Thread*> threads;
+static std::vector<Thread*> threads, graves;  // graves: ended, their host threads about to be gone
 static Thread* cur = nullptr;
 static thread_local Thread* self = nullptr;
 static u64 order_counter = 0;
@@ -91,7 +91,7 @@ static void switch_to(Thread* t) {
     t->go = true;
     t->cv.notify_one();
     if (!me) return;
-    if (me->state == Thread::Dead) park(l);
+    if (me->state == Thread::Dead) return;
     me->cv.wait(l, [&] { return me->go; });
     me->go = false;
     if (quit) { ended = true; end_cv.notify_all(); park(l); }
@@ -227,11 +227,25 @@ static void thread_main(Thread* t) {
         t->cv.wait(l, [&] { return t->go; });
         t->go = false;
     }
-    guest_call(&t->c, t->start, {t->arg1, t->arg2});
-    end_thread(t->c.r[DUKE_EAX]);
+    // A thread may end from deep inside the game's code; it comes back here so that the host thread ends as usual.
+    if (!__builtin_setjmp(t->way_out)) {
+        guest_call(&t->c, t->start, {t->arg1, t->arg2});
+        end_thread(t->c.r[DUKE_EAX]);
+    }
+    t->gone = true;
+}
+static void bury() {
+    std::erase_if(graves, [](Thread* t) {
+        if (!t->gone) return false;
+        pages_free(t->stack);
+        pool_free(t->c.fs);
+        delete t;
+        return true;
+    });
 }
 
 Thread* create_thread(u32 start, u32 arg1, u32 arg2, u32 stack_bytes, u32 tls_bytes, bool suspended) {
+    bury();
     auto* t = new Thread;
     t->id = next_id += 4;
     t->start = start; t->arg1 = arg1; t->arg2 = arg2;
@@ -266,11 +280,7 @@ Thread* create_thread(u32 start, u32 arg1, u32 arg2, u32 stack_bytes, u32 tls_by
     t->c.r[DUKE_ESP] = ((tls_bytes ? tls : top) - 16) & ~15u;
     t->order = ++order_counter;
     threads.push_back(t);
-#ifdef _WIN32
     t->host = std::thread(thread_main, t);
-#else
-    t->host = std::thread(thread_main, t);
-#endif
     t->host.detach();
     return t;
 }
@@ -287,9 +297,9 @@ void end_thread(u32 status) {
     t->state = Thread::Dead;
     threads.erase(std::find(threads.begin(), threads.end(), t));
     if (threads.empty()) stop();
+    graves.push_back(t);
     block();
-    std::unique_lock l(m);
-    park(l);
+    __builtin_longjmp(t->way_out, 1);
 }
 
 int resume_thread(Thread* t) {
