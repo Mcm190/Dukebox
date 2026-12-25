@@ -319,6 +319,13 @@ const std::unordered_map<u32, Export> exports = {
         } else if (a[5] == 0x74004 && room >= 32) {  // partition: 750 MB, like the console's cache partitions
             wr<u64>(out, 0x80000); wr<u64>(out + 8, 0x2EE00000); w32(out + 20, 1);
             n = 32;
+        } else if (const u32 in = a[6]; a[5] == 0x4D014 && in && a[7] >= 0x2C && rd<u8>(in + 0x1C) == 0x5A && (rd<u8>(in + 0x1E) & 0x3F) == 0x3E) {
+            // A command to the drive: MODE SENSE, page 3E. Programs that only run from an original disc (allowed media 2 in
+            // their header) ask this at the start and go back to the dashboard unless the drive has recognised the disc.
+            // Many copies have that header changed and never ask, so test with one that has it as it was.
+            const u8 page[] = {0, 0x1A, 0, 0, 0, 0, 0, 0, 0x3E, 0x12, 1, 1, 1};  // game partition, valid, authenticated
+            const u32 to = r32(in + 0x14), size = r32(in + 0x0C);
+            if (to) { memset(ptr(to), 0, size); memcpy(ptr(to), page, std::min<size_t>(size, sizeof page)); }
         } else log("NtDeviceIoControlFile: code %X", a[5]);
         return io_done(a[1], 0, 0, a[4], 0, n);
     }),
