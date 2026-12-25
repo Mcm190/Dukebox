@@ -22,11 +22,14 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "dukebox/gpu.h"
 #include "fixed_vert.h"
 #include "flip_d3d12.h"
 #include "frame.h"
+#include "general_fixed_vert.h"
+#include "general_pixel_frag.h"
 #include "pixel_frag.h"
 #include "screen_frag.h"
 #include "screen_vert.h"
@@ -89,18 +92,24 @@ std::vector<VkImageView> swap_views;
 bool swap_stale = true;
 VkPhysicalDeviceProperties props;
 bool formats_ok[32];
+bool free_blending;  // the driver takes the blending while drawing: VK_EXT_extended_dynamic_state3
 
 VkDescriptorSetLayout set_layout, texture_layout;
 VkPipelineLayout pipeline_layout;
 VkDescriptorPool descriptor_pool;
-VkShaderModule fixed_vs, pixel_fs;
+VkShaderModule fixed_vs, pixel_fs, general_vs, general_fs;
 VkPipelineCache pipeline_cache;
 Buffer constants;
 Texture dummy[3];
+std::mutex pipeline_lock;                // for the next seven
+std::condition_variable pipeline_news;
 std::unordered_map<u64, VkPipeline> pipelines;
-std::mutex pipeline_lock;
+std::unordered_set<u64> pipelines_asked, pipelines_begun;  // asked: of the makers, ever; begun: somebody is making it now
+std::deque<PipelineKey> pipelines_wanted;
 std::vector<PipelineKey> pipeline_keys;  // everything used so far, for the next start
-std::vector<std::thread> warmers;
+struct { double total = 0, longest = 0; } making;  // ms
+std::vector<std::thread> makers;
+u64 general_frames;                      // drawn with a general shader somewhere
 std::unordered_map<u64, VkSampler> samplers;
 std::unordered_map<u32, Texture> textures;
 std::unordered_map<u32, GpuTarget> targets;
@@ -337,49 +346,33 @@ VkBlendFactor blend_factor(u32 f) {
     }
     return VK_BLEND_FACTOR_ONE;
 }
-VkPipeline make_pipeline(const PipelineKey& k);
-VkPipeline pipeline(PipelineKey k) {
-    k.topology &= 0x7F;
-    const u64 h = XXH3_64bits(&k, sizeof k);
-    { std::lock_guard l(pipeline_lock); if (auto i = pipelines.find(h); i != pipelines.end()) return i->second; }
-    const VkPipeline p = make_pipeline(k);
-    std::lock_guard l(pipeline_lock);
-    auto [i, fresh] = pipelines.try_emplace(h, p);
-    if (fresh) pipeline_keys.push_back(k); else vkDestroyPipeline(device, p, nullptr);  // another thread was first
-    return i->second;
-}
-VkPipeline make_pipeline(const PipelineKey& k) {
-
-    VkSpecializationMapEntry ve[10], pe[51];
-    for (u32 i = 0; i < 10; i++) ve[i] = {i, i * 4, 4};
-    for (u32 i = 0; i < 51; i++) pe[i] = {i, i * 4, 4};
-    const VkSpecializationInfo vs{10, ve, sizeof k.vs, k.vs}, ps{51, pe, sizeof k.ps, k.ps};
-    VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = fixed_vs; stages[0].pName = "main"; stages[0].pSpecializationInfo = &vs;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = pixel_fs; stages[1].pName = "main"; stages[1].pSpecializationInfo = &ps;
-
-    VkVertexInputBindingDescription bind[5];
-    for (u32 i = 0; i < 4; i++) bind[i] = {i, k.stride[i], VK_VERTEX_INPUT_RATE_VERTEX};
-    bind[4] = {4, 0, VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attrs[16];
-    u32 n = 0;
-    for (u32 i : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 9u, 10u, 11u, 12u}) {
-        const auto& a = k.attr[i];
-        if (a.format != VertexFormat::None) attrs[n++] = {i, a.stream, vertex_format(a.format), a.offset};
-        else attrs[n++] = {i, 4, VK_FORMAT_R32G32B32A32_SFLOAT, i == 3 ? 16u : i == 4 ? 32u : 0u};
+// A driver takes from a few to hundreds of milliseconds to compile the shaders for a material, and a new scene brings
+// dozens of materials at once. So they are made by threads in the background, and until one is there its draws use the
+// general shaders, which read the material while drawing. What is left to tell general pipelines apart is little more
+// than the blending, so a few of them do for a whole game and are made at the start.
+constexpr u32 kAttributes[] = {0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12};  // those the vertex shader reads
+constexpr bool is_floats(VertexFormat f) { return f >= VertexFormat::Float1 && f <= VertexFormat::Float4; }
+u64 name_of(PipelineKey& k) { k.topology &= 0x7F; return XXH3_64bits(&k, sizeof k); }
+PipelineKey general_key(PipelineKey k) {
+    name_of(k);
+    memset(k.vs, 0, sizeof k.vs); memset(k.ps, 0, sizeof k.ps);
+    // Each attribute has a binding of its own, so where it lies in the vertex is said while drawing. Floats are read as
+    // four whatever there is (behind the last vertex is room), but Vulkan wants them to fit into the stride.
+    for (u32 i = 0; i < 16; i++) {
+        auto& a = k.attr[i];
+        VertexFormat f = a.format;
+        if (f == VertexFormat::None) f = i == 3 || i == 4 ? VertexFormat::Color : i == 1 ? VertexFormat::Ubyte4 : VertexFormat::Float4;
+        else if (is_floats(f) && k.stride[a.stream] >= 16) f = VertexFormat::Float4;
+        a = {f, 0, 0};
     }
-    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = 5; vi.pVertexBindingDescriptions = bind;
-    vi.vertexAttributeDescriptionCount = n; vi.pVertexAttributeDescriptions = attrs;
-    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = k.topology == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : k.topology == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : k.topology == 4 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    vp.viewportCount = vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.polygonMode = k.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL; rs.lineWidth = 1; rs.depthBiasEnable = VK_TRUE;
-    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    memset(k.stride, 0, sizeof k.stride);
+    if (k.topology == 4) k.topology = 3;
+    if (free_blending) k.blend = k.color_mask = 0, k.blend_src = k.blend_dst = k.blend_op = 0;
+    k.color_format = 0;
+    k.general = 1;
+    return k;
+}
+VkPipelineColorBlendAttachmentState blending(const PipelineKey& k) {
     VkPipelineColorBlendAttachmentState ba{};
     ba.colorWriteMask = k.color_mask;
     ba.blendEnable = k.blend;
@@ -397,13 +390,91 @@ VkPipeline make_pipeline(const PipelineKey& k) {
     };
     ba.srcAlphaBlendFactor = alpha(ba.srcColorBlendFactor); ba.dstAlphaBlendFactor = alpha(ba.dstColorBlendFactor);
     ba.colorBlendOp = ba.alphaBlendOp = k.blend_op == 0x800A || k.blend_op == 0xF005 ? VK_BLEND_OP_SUBTRACT : k.blend_op == 0x800B ? VK_BLEND_OP_REVERSE_SUBTRACT : k.blend_op == 0x8007 ? VK_BLEND_OP_MIN : k.blend_op == 0x8008 ? VK_BLEND_OP_MAX : VK_BLEND_OP_ADD;
+    return ba;
+}
+VkPrimitiveTopology topology_of(u32 t) { return t == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : t == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : t == 4 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; }
+VkPipeline make_pipeline(const PipelineKey& k);
+VkPipeline pipeline(PipelineKey k) {  // makes it if it has to
+    const u64 h = name_of(k);
+    std::unique_lock l(pipeline_lock);
+    for (;;) {
+        if (auto i = pipelines.find(h); i != pipelines.end()) return i->second;
+        if (pipelines_begun.insert(h).second) break;
+        pipeline_news.wait(l);
+    }
+    l.unlock();
+    const auto t = std::chrono::steady_clock::now();
+    const VkPipeline p = make_pipeline(k);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    l.lock();
+    making.total += ms; making.longest = std::max(making.longest, ms);
+    pipelines[h] = p;
+    pipelines_begun.erase(h);
+    if (p) pipeline_keys.push_back(k);
+    pipeline_news.notify_all();
+    return p;
+}
+VkPipeline pipeline_if_made(PipelineKey k) {
+    const u64 h = name_of(k);
+    std::lock_guard l(pipeline_lock);
+    auto i = pipelines.find(h);
+    return i == pipelines.end() ? VK_NULL_HANDLE : i->second;
+}
+void make_pipelines() {  // a maker
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    for (;;) {
+        PipelineKey k;
+        {
+            std::unique_lock l(pipeline_lock);
+            pipeline_news.wait(l, [] { return quit || !pipelines_wanted.empty(); });
+            if (quit) return;
+            k = pipelines_wanted.front();
+            pipelines_wanted.pop_front();
+        }
+        pipeline(k);
+    }
+}
+VkPipeline make_pipeline(const PipelineKey& k) {
+    VkSpecializationMapEntry ve[10], pe[51];
+    for (u32 i = 0; i < 10; i++) ve[i] = {i, i * 4, 4};
+    for (u32 i = 0; i < 51; i++) pe[i] = {i, i * 4, 4};
+    const VkSpecializationInfo vs{10, ve, sizeof k.vs, k.vs}, ps{51, pe, sizeof k.ps, k.ps};
+    VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = k.general ? general_vs : fixed_vs; stages[0].pName = "main"; stages[0].pSpecializationInfo = k.general ? nullptr : &vs;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = k.general ? general_fs : pixel_fs; stages[1].pName = "main"; stages[1].pSpecializationInfo = k.general ? nullptr : &ps;
+
+    VkVertexInputBindingDescription bind[std::size(kAttributes)];
+    for (u32 i = 0; i < std::size(kAttributes); i++) bind[i] = {i, i < 4 ? k.stride[i] : 0u, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[16];
+    u32 n = 0;
+    for (u32 i : kAttributes) {
+        const auto& a = k.attr[i];
+        if (k.general) attrs[n] = {i, n, vertex_format(a.format), 0}, n++;
+        else if (a.format != VertexFormat::None) attrs[n++] = {i, a.stream, vertex_format(a.format), a.offset};
+        else attrs[n++] = {i, 4, VK_FORMAT_R32G32B32A32_SFLOAT, i == 3 ? 16u : i == 4 ? 32u : 0u};
+    }
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = k.general ? u32(std::size(kAttributes)) : 5; vi.pVertexBindingDescriptions = bind;
+    vi.vertexAttributeDescriptionCount = n; vi.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = topology_of(k.topology);
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = k.wireframe ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL; rs.lineWidth = 1; rs.depthBiasEnable = VK_TRUE;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    const VkPipelineColorBlendAttachmentState ba = blending(k);
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1; cb.pAttachments = &ba;
     static constexpr VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
                                                  VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-                                                 VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+                                                 VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                                 VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,  // from here: general only
+                                                 VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT, VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT, VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};  // and free_blending
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = std::size(dynamic); dy.pDynamicStates = dynamic;
+    dy.dynamicStateCount = u32(std::size(dynamic)) - (!k.general ? 5 : !free_blending ? 3 : 0); dy.pDynamicStates = dynamic;
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = 1; ri.pColorAttachmentFormats = &kColor;
     if (k.has_depth) ri.depthAttachmentFormat = ri.stencilAttachmentFormat = kDepth;
@@ -501,7 +572,8 @@ struct Recorder {
         vkCmdBlitImage(c, a.image, a.layout, b.image, b.layout, 1, &r, VK_FILTER_NEAREST);
     }
 
-    VkDeviceSize xf_at = 0, li_at = 0, px_at = 0, xf_step = 0, li_step = 0, px_step = 0;
+    VkDeviceSize xf_at = 0, li_at = 0, px_at = 0, mt_at = 0, xf_step = 0, li_step = 0, px_step = 0, mt_step = 0;
+    bool general = false, ever_general = false;  // the bound pipeline is, any was
     u32 bound_pipeline = ~0u;
     VkPipeline last = VK_NULL_HANDLE;
     u64 bound_textures = 0;
@@ -533,7 +605,10 @@ struct Recorder {
         const PipelineKey& k = f.pipelines[d.pipeline];
         if (d.pipeline != bound_pipeline) {
             bound_pipeline = d.pipeline;
-            const VkPipeline p = pipeline(k);
+            static const bool always = std::getenv("DUKEBOX_GENERAL");  // to compare the two
+            VkPipeline p = always ? VK_NULL_HANDLE : pipeline_if_made(k);
+            general = !p;
+            if (general) { p = pipeline(general_key(k)); ever_general = true; }
             if (!p) { bound_pipeline = ~0u; return; }
             if (p != last) vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, last = p);
         }
@@ -553,8 +628,8 @@ struct Recorder {
         for (int i = 0; i < 4; i++) bc[i] = float(d.blend_color >> (i == 3 ? 24 : 16 - 8 * i) & 255) / 255;
         vkCmdSetBlendConstants(c, bc);
 
-        const u32 off[3] = {u32(xf_at + d.transform * xf_step), u32(li_at + d.light * li_step), u32(px_at + d.pixel * px_step)};
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &pass->set, 3, off);
+        const u32 off[4] = {u32(xf_at + d.transform * xf_step), u32(li_at + d.light * li_step), u32(px_at + d.pixel * px_step), u32(mt_at + d.pipeline * mt_step)};
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &pass->set, 4, off);
 
         const u64 th = XXH3_64bits(d.texture, sizeof d.texture) | 1;
         if (th != bound_textures) {
@@ -578,14 +653,34 @@ struct Recorder {
             }
             vkCmdPushDescriptorSetKHR(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 1, 3, w);
         }
-        VkBuffer b[5]; VkDeviceSize o[5];
-        for (int i = 0; i < 4; i++) {
-            const bool used = k.stride[i] || i == 0;
-            b[i] = used ? static_cast<VkBuffer>(f.chunks[d.stream[i].chunk].buffer) : constants.buffer;
-            o[i] = used ? d.stream[i].offset : 0;
+        VkBuffer b[std::size(kAttributes)]; VkDeviceSize o[std::size(kAttributes)], strides[std::size(kAttributes)];
+        if (general) {
+            u32 n = 0;
+            for (u32 i : kAttributes) {
+                const auto& a = k.attr[i];
+                const bool used = a.format != VertexFormat::None;
+                b[n] = used ? static_cast<VkBuffer>(f.chunks[d.stream[a.stream].chunk].buffer) : constants.buffer;
+                o[n] = used ? d.stream[a.stream].offset + a.offset : i == 3 ? 48 : i == 1 || i == 4 ? 52 : 0;
+                strides[n++] = used ? k.stride[a.stream] : 0;
+            }
+            vkCmdBindVertexBuffers2(c, 0, n, b, o, nullptr, strides);
+            vkCmdSetPrimitiveTopology(c, topology_of(k.topology & 0x7F));
+            if (free_blending) {
+                const VkPipelineColorBlendAttachmentState ba = blending(k);
+                const VkColorBlendEquationEXT e{ba.srcColorBlendFactor, ba.dstColorBlendFactor, ba.colorBlendOp, ba.srcAlphaBlendFactor, ba.dstAlphaBlendFactor, ba.alphaBlendOp};
+                vkCmdSetColorBlendEnableEXT(c, 0, 1, &ba.blendEnable);
+                vkCmdSetColorBlendEquationEXT(c, 0, 1, &e);
+                vkCmdSetColorWriteMaskEXT(c, 0, 1, &ba.colorWriteMask);
+            }
+        } else {
+            for (int i = 0; i < 4; i++) {
+                const bool used = k.stride[i] || i == 0;
+                b[i] = used ? static_cast<VkBuffer>(f.chunks[d.stream[i].chunk].buffer) : constants.buffer;
+                o[i] = used ? d.stream[i].offset : 0;
+            }
+            b[4] = constants.buffer; o[4] = 0;
+            vkCmdBindVertexBuffers(c, 0, 5, b, o);
         }
-        b[4] = constants.buffer; o[4] = 0;
-        vkCmdBindVertexBuffers(c, 0, 5, b, o);
         vkCmdBindIndexBuffer(c, static_cast<VkBuffer>(f.chunks[d.index.chunk].buffer), d.index.offset, k.topology & 0x80 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
         vkCmdDrawIndexed(c, d.count, 1, 0, 0, 0);
     }
@@ -649,14 +744,15 @@ void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms,
     const VkCommandBuffer c = s.cmd;
     Recorder r{c, f};
     const VkDeviceSize ua = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
-    r.xf_step = align(sizeof(TransformBlock), ua); r.li_step = align(sizeof(LightBlock), ua); r.px_step = align(sizeof(PixelBlock), ua);
+    r.xf_step = align(sizeof(TransformBlock), ua); r.li_step = align(sizeof(LightBlock), ua); r.px_step = align(sizeof(PixelBlock), ua); r.mt_step = align(sizeof(MaterialBlock), ua);
     r.li_at = r.xf_step * transforms.size();
     r.px_at = r.li_at + r.li_step * f.lights.size();
-    if (grow(s.uniforms, r.px_at + r.px_step * f.pixels.size() + 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
-        const VkDescriptorBufferInfo bi[3] = {{s.uniforms.buffer, 0, sizeof(TransformBlock)}, {s.uniforms.buffer, 0, sizeof(LightBlock)}, {s.uniforms.buffer, 0, sizeof(PixelBlock)}};
+    r.mt_at = r.px_at + r.px_step * f.pixels.size();
+    if (grow(s.uniforms, r.mt_at + r.mt_step * f.pipelines.size() + 4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+        const VkDescriptorBufferInfo bi[4] = {{s.uniforms.buffer, 0, sizeof(TransformBlock)}, {s.uniforms.buffer, 0, sizeof(LightBlock)}, {s.uniforms.buffer, 0, sizeof(PixelBlock)}, {s.uniforms.buffer, 0, sizeof(MaterialBlock)}};
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = s.set; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        for (u32 i = 0; i < 3; i++) { w.dstBinding = i; w.pBufferInfo = &bi[i]; vkUpdateDescriptorSets(device, 1, &w, 0, nullptr); }
+        for (u32 i = 0; i < 4; i++) { w.dstBinding = i; w.pBufferInfo = &bi[i]; vkUpdateDescriptorSets(device, 1, &w, 0, nullptr); }
     }
     for (size_t i = 0; i < transforms.size(); i++) {
         TransformBlock x = transforms[i];
@@ -666,6 +762,12 @@ void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms,
     }
     for (size_t i = 0; i < f.lights.size(); i++) memcpy(s.uniforms.map + r.li_at + i * r.li_step, &f.lights[i], sizeof(LightBlock));
     for (size_t i = 0; i < f.pixels.size(); i++) memcpy(s.uniforms.map + r.px_at + i * r.px_step, &f.pixels[i], sizeof(PixelBlock));
+    for (size_t i = 0; i < f.pipelines.size(); i++) {
+        MaterialBlock b{};
+        memcpy(b.vs, f.pipelines[i].vs, sizeof f.pipelines[i].vs); memcpy(b.ps, f.pipelines[i].ps, sizeof f.pipelines[i].ps);
+        for (u32 a : kAttributes) if (const VertexFormat vf = f.pipelines[i].attr[a].format; is_floats(vf)) b.missing |= u32(int(VertexFormat::Float4) - int(vf)) << (a * 2);
+        memcpy(s.uniforms.map + r.mt_at + i * r.mt_step, &b, sizeof b);
+    }
 
     VkDeviceSize bytes = 0;
     if (uploads) for (auto& u : f.uploads) bytes = align(bytes, 16) + u.data.size();
@@ -690,6 +792,7 @@ void record(PerFrame& p, Pass& s, const std::vector<TransformBlock>& transforms,
         case Command::Draw: r.draw(f.draws[k.index]); break;
     }
     r.end();
+    general_frames += r.ever_general;
 }
 
 // ---- the screen ----
@@ -1169,18 +1272,26 @@ std::vector<u8> read_all(const std::string& path) {
     }
     return v;
 }
-// What earlier sessions drew with is made again before the game asks, on every processor core: making one while
-// playing takes long enough to be felt.
+// Made before the game asks: general pipelines for the usual ways of blending, then what earlier sessions drew with.
 void warm_up() {
-    struct Work { std::vector<PipelineKey> keys; std::atomic<size_t> next{0}; };
-    auto work = std::make_shared<Work>();
+    std::vector<PipelineKey> keys;
     const std::vector<u8> v = read_all(cache_path("states.bin"));
-    if (v.size() < 8 || memcmp(v.data(), kStatesMagic, 8)) return;
-    work->keys.resize((v.size() - 8) / sizeof(PipelineKey));
-    memcpy(work->keys.data(), v.data() + 8, work->keys.size() * sizeof(PipelineKey));
-    log("graphics: preparing %zu materials from earlier", work->keys.size());
-    for (unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 12u); n--;)
-        warmers.emplace_back([work] { for (size_t i; !quit && (i = work->next++) < work->keys.size();) pipeline(work->keys[i]); });
+    if (v.size() >= 8 && !memcmp(v.data(), kStatesMagic, 8)) {
+        keys.resize((v.size() - 8) / sizeof(PipelineKey));
+        memcpy(keys.data(), v.data() + 8, keys.size() * sizeof(PipelineKey));
+        log("graphics: preparing %zu materials from earlier", keys.size());
+        std::stable_partition(keys.begin(), keys.end(), [](auto& k) { return k.general; });
+    }
+    constexpr u16 kAdd = 0x8006, kUsual[][2] = {{0, 0}, {0x302, 0x303}, {0x302, 1}, {1, 1}, {1, 0x303}, {0x306, 0x303}, {0, 1}};  // GL's numbers: source, destination
+    for (size_t i = std::size(kUsual); i--;) {
+        PipelineKey k{};
+        k.stride[0] = 16;
+        if (i) { k.blend = 1; k.blend_src = kUsual[i][0]; k.blend_dst = kUsual[i][1]; k.blend_op = kAdd; }
+        k.color_mask = 15; k.has_depth = 1;
+        for (u8 t : {0, 1, 3}) if (k.topology = t; t == 3 || !i) keys.insert(keys.begin(), general_key(k));
+    }
+    std::lock_guard l(pipeline_lock);
+    for (auto& k : keys) if (pipelines_asked.insert(name_of(k)).second) pipelines_wanted.push_back(k);
 }
 }  // namespace
 
@@ -1252,13 +1363,26 @@ bool start(SDL_Window* w, std::string* error) {
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = family; qi.queueCount = 1; qi.pQueuePriorities = &one;
     std::vector<const char*> dext{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    u32 en = 0;
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, nullptr);
+    std::vector<VkExtensionProperties> es(en);
+    vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, es.data());
+    auto offers = [&](const char* name) { return std::any_of(es.begin(), es.end(), [&](auto& x) { return !strcmp(x.extensionName, name); }); };
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT fb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    if (offers(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT h{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h};
+        vkGetPhysicalDeviceFeatures2(physical_device, &ask);
+        free_blending = h.extendedDynamicState3ColorBlendEnable && h.extendedDynamicState3ColorBlendEquation && h.extendedDynamicState3ColorWriteMask;
+    }
+    if (free_blending) {
+        dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        fb.extendedDynamicState3ColorBlendEnable = fb.extendedDynamicState3ColorBlendEquation = fb.extendedDynamicState3ColorWriteMask = VK_TRUE;
+        f13.pNext = &fb;
+    }
     bool d3d12 = settings.present_d3d12 && window;
     if (d3d12) {
-        u32 en = 0;
-        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, nullptr);
-        std::vector<VkExtensionProperties> es(en);
-        vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &en, es.data());
-        d3d12 = std::any_of(es.begin(), es.end(), [](auto& x) { return !strcmp(x.extensionName, FlipD3d12::kNeeds); });
+        d3d12 = offers(FlipD3d12::kNeeds);
         if (d3d12) dext.push_back(FlipD3d12::kNeeds);
         else log("graphics: Direct3D 12: the Vulkan driver can't share pictures with it");
     }
@@ -1294,21 +1418,21 @@ bool start(SDL_Window* w, std::string* error) {
     ai.physicalDevice = physical_device; ai.device = device; ai.instance = instance; ai.vulkanApiVersion = VK_API_VERSION_1_3; ai.pVulkanFunctions = &fn;
     if (!check(vmaCreateAllocator(&ai, &vma), "vmaCreateAllocator")) return fail("Graphics memory could not be set up.");
 
-    VkDescriptorSetLayoutBinding ub[3], tb[3];
+    VkDescriptorSetLayoutBinding ub[4], tb[3];
+    for (u32 i = 0; i < 4; i++) ub[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (u32 i = 0; i < 3; i++) {
-        ub[i] = {i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         tb[i] = {i * 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.bindingCount = 3; li.pBindings = ub;
+    li.bindingCount = 4; li.pBindings = ub;
     vkCreateDescriptorSetLayout(device, &li, nullptr, &set_layout);
-    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; li.pBindings = tb;
+    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; li.bindingCount = 3; li.pBindings = tb;
     vkCreateDescriptorSetLayout(device, &li, nullptr, &texture_layout);
     const VkDescriptorSetLayout sets[2] = {set_layout, texture_layout};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 2; pl.pSetLayouts = sets;
     vkCreatePipelineLayout(device, &pl, nullptr, &pipeline_layout);
-    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * 2 * kFrames};
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4 * 2 * kFrames};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = 2 * kFrames; dp.poolSizeCount = 1; dp.pPoolSizes = &ps;
     vkCreateDescriptorPool(device, &dp, nullptr, &descriptor_pool);
@@ -1330,6 +1454,8 @@ bool start(SDL_Window* w, std::string* error) {
     }
     fixed_vs = module(fixed_vert, sizeof fixed_vert);
     pixel_fs = module(pixel_frag, sizeof pixel_frag);
+    general_vs = module(general_fixed_vert, sizeof general_fixed_vert);
+    general_fs = module(general_pixel_frag, sizeof general_pixel_frag);
 
     const std::vector<u8> saved = read_all(cache_path());
     VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -1338,7 +1464,9 @@ bool start(SDL_Window* w, std::string* error) {
 
     constants = make_buffer(64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     const float defaults[12] = {0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0};
+    const u32 bytes[2] = {0xFFFFFFFF, 0};
     memcpy(constants.map, defaults, sizeof defaults);
+    memcpy(constants.map + sizeof defaults, bytes, sizeof bytes);
 
     for (auto& f : frames) {
         for (Pass& p : f.pass) {
@@ -1380,16 +1508,19 @@ bool start(SDL_Window* w, std::string* error) {
         vkQueueWaitIdle(queue);
     }
     warm_up();
+    for (unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 12u); n--;) makers.emplace_back(make_pipelines);
     worker = std::thread(render_loop);
     return true;
 }
 
 void shutdown() {
     if (!worker.joinable()) return;
-    { std::lock_guard l(mutex); quit = true; }
+    { std::scoped_lock l(mutex, pipeline_lock); quit = true; }
     changed.notify_all();
+    pipeline_news.notify_all();
     worker.join();
-    for (auto& w : warmers) w.join();
+    for (auto& m : makers) m.join();
+    log("graphics: %zu materials made in %.1f s, the longest in %.0f ms; %llu of %llu frames used the general shaders", pipelines.size(), making.total / 1000, making.longest, (unsigned long long)general_frames, (unsigned long long)totals.frames);
     vkDeviceWaitIdle(device);
     if (flip) { drop_swapchain(); flip.reset(); }
     if (!cache_path().empty()) {
@@ -1432,6 +1563,15 @@ void* frame_alloc(Frame* f, u32 bytes, u32 al, BufferRef* ref) {
     f->chunks.push_back({b.map, u32(b.size), bytes, b.buffer, b.memory});
     *ref = {u32(f->chunks.size() - 1), 0};
     return b.map;
+}
+void pipeline_wanted(const PipelineKey& key) {
+    PipelineKey k = key;
+    const u64 h = name_of(k);
+    std::lock_guard l(pipeline_lock);
+    if (!pipelines_asked.insert(h).second) return;
+    pipelines_wanted.push_front(k);  // before what an earlier session used
+    if (PipelineKey g = general_key(k); pipelines_asked.insert(name_of(g)).second) pipelines_wanted.push_front(g);
+    pipeline_news.notify_all();
 }
 bool vertex_format_supported(VertexFormat f) { return formats_ok[int(f)]; }
 

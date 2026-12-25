@@ -369,8 +369,9 @@ bool copy_vertices(const Layout& l, const Source* src, u32 first, u32 last, Draw
         if (v.key) copied[v.key] = {v.stride, first, last, dr->stream[s]};
     }
     if (convs) {
+        converted_bytes = std::max(converted_bytes, 16u);  // so that the general pipelines can read four floats
         k->stride[3] = u16(converted_bytes);
-        float* to = static_cast<float*>(frame_alloc(frame, count * converted_bytes, 16, &dr->stream[3]));
+        float* to = static_cast<float*>(frame_alloc(frame, count * converted_bytes + 16, 16, &dr->stream[3]));
         for (int n = 0; n < convs; n++) {
             const Layout::Attr& a = l.a[conv[n].attr];
             const Source& v = src[a.stream];
@@ -623,7 +624,7 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
     dr.pixel = intern(frame->pixels, p);
     const u64 h = XXH3_64bits(&k, sizeof k);
     auto [it, added] = pipeline_index.try_emplace(h, u32(frame->pipelines.size()));
-    if (added) frame->pipelines.push_back(k);
+    if (added) { frame->pipelines.push_back(k); pipeline_wanted(k); }
     dr.pipeline = it->second;
     dr.identity = identity;
     if (backdrop) {

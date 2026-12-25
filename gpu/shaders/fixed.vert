@@ -1,18 +1,25 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Direct3D 8's fixed vertex pipeline. Every constant_id is known when a pipeline is made, so the driver keeps only
-// the parts a material uses.
+// the parts a material uses. With GENERAL they are read while drawing instead: one shader for every material, slower to
+// run, but there from the start.
 #include "common.glsl"
-layout(constant_id = 0) const uint SCREEN = 0;      // positions are pixels already (D3DFVF_XYZRHW)
-layout(constant_id = 1) const uint BLEND = 0;       // D3DVERTEXBLENDFLAGS
-layout(constant_id = 2) const uint LIGHTING = 0;
-layout(constant_id = 3) const uint FLAGS = 0;       // 1 specular, 2 local viewer, 4 colour from vertices, 8 normalise, 16 range fog, 32 fog from specular alpha
-layout(constant_id = 4) const uint SOURCES = 0;     // 2 bits each: diffuse, specular, ambient, emissive
-layout(constant_id = 5) const uint FOG = 0;         // 0 none, 1 exp, 2 exp2, 3 linear
-layout(constant_id = 6) const uint TEXGEN = 0;      // 8 bits per stage: coordinate set, generator << 4
-layout(constant_id = 7) const uint TEXXF = 0;       // 8 bits per stage: component count, 8 projected
-layout(constant_id = 8) const uint SIZES = 0;       // 4 bits per coordinate set: components in the vertex
-layout(constant_id = 9) const uint FORCE_W = 0;     // per attribute: the fetched w is not the vertex's
+#ifdef GENERAL
+layout(set = 0, binding = 3, std140) uniform Material { uvec4 word[16]; } material;
+#define S(id, name) uint name = material.word[id >> 2][id & 3];
+#else
+#define S(id, name) layout(constant_id = id) const uint name = 0;
+#endif
+S(0, SCREEN)      // positions are pixels already (D3DFVF_XYZRHW)
+S(1, BLEND)       // D3DVERTEXBLENDFLAGS
+S(2, LIGHTING)
+S(3, FLAGS)       // 1 specular, 2 local viewer, 4 colour from vertices, 8 normalise, 16 range fog, 32 fog from specular alpha
+S(4, SOURCES)     // 2 bits each: diffuse, specular, ambient, emissive
+S(5, FOG)         // 0 none, 1 exp, 2 exp2, 3 linear
+S(6, TEXGEN)      // 8 bits per stage: coordinate set, generator << 4
+S(7, TEXXF)       // 8 bits per stage: component count, 8 projected
+S(8, SIZES)       // 4 bits per coordinate set: components in the vertex
+S(9, FORCE_W)     // per attribute: the fetched w is not the vertex's
 
 layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec4 a_weight;
@@ -25,6 +32,20 @@ layout(location = 9) in vec4 a_tex0;
 layout(location = 10) in vec4 a_tex1;
 layout(location = 11) in vec4 a_tex2;
 layout(location = 12) in vec4 a_tex3;
+#ifdef GENERAL
+// Every attribute of floats comes as four of them here; the ones that the vertex does not have get their defaults.
+S(10, MISSING)                       // 2 bits per attribute: how many
+vec4 whole(vec4 v, uint i) {
+    const uint n = (MISSING >> (i * 2u)) & 3u;
+    return vec4(v.x, n > 2u ? 0.0 : v.y, n > 1u ? 0.0 : v.z, n > 0u ? 1.0 : v.w);
+}
+#define a_pos whole(a_pos, 0)
+#define a_weight whole(a_weight, 1)
+#define a_tex0 whole(a_tex0, 9)
+#define a_tex1 whole(a_tex1, 10)
+#define a_tex2 whole(a_tex2, 11)
+#define a_tex3 whole(a_tex3, 12)
+#endif
 
 struct Light { vec4 diffuse, specular, ambient, position, direction, atten, spot; };  // atten: range, a0..a2; spot: falloff, cos theta/2, cos phi/2, type
 layout(set = 0, binding = 1, std140) uniform Lighting {
@@ -35,9 +56,9 @@ layout(set = 0, binding = 1, std140) uniform Lighting {
     Light light[8];
 } li;
 
-vec4 source(uint shift, vec4 material) {
+vec4 source(uint shift, vec4 otherwise) {
     const uint s = (FLAGS & 4u) != 0u ? (SOURCES >> shift) & 3u : 0u;
-    return s == 1u ? a_diffuse : s == 2u ? a_specular : material;
+    return s == 1u ? a_diffuse : s == 2u ? a_specular : otherwise;
 }
 vec4 fix_w(vec4 v, uint i) { return (FORCE_W & (1u << i)) != 0u ? vec4(v.xyz, 1.0) : v; }
 mat3 normal_matrix(mat4 m) {

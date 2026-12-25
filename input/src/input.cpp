@@ -143,6 +143,11 @@ Pad read(SDL_Gamepad* g, bool keyboard) {
     return p;
 }
 
+void plug_in(SDL_JoystickID id) {  // under the lock
+    for (auto& p : players) if (p.pad && SDL_GetGamepadID(p.pad) == id) return;
+    for (auto& p : players) if (!p.pad) { p.pad = SDL_OpenGamepad(id); break; }
+}
+
 #define FN(name) void name(DukeCtx* c)
 bool is_gamepad(u32 type) { const u32 t = symbol("XDEVICE_TYPE_GAMEPAD"); return !t || t == type; }
 u32 connected() {
@@ -202,14 +207,20 @@ bool start(std::string*) {
     const struct { const char* name; DukeFn fn; } entries[] = {{"XInitDevices", init}, {"XGetDevices", get_devices}, {"XGetDeviceChanges", get_changes}, {"XInputOpen", open}, {"XInputClose", close}, {"XInputGetState", get_state}, {"XInputSetState", set_state}};
     int n = 0;
     for (auto& e : entries) if (const u32 a = symbol(e.name)) { replace(a, e.fn); n++; }
-    log("input: %d functions replaced", n);
+    // Controllers that were there before: whoever read the events until now, the launcher, has had theirs.
+    int pads = 0;
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&pads)) {
+        std::lock_guard l(mutex);
+        for (int i = 0; i < pads; i++) plug_in(ids[i]);
+        SDL_free(ids);
+    }
+    log("input: %d functions replaced, %d controllers", n, pads);
     return true;
 }
 void event(const SDL_Event& e) {
     std::lock_guard l(mutex);
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
-        for (auto& p : players) if (p.pad && SDL_GetGamepadID(p.pad) == e.gdevice.which) return;
-        for (auto& p : players) if (!p.pad) { p.pad = SDL_OpenGamepad(e.gdevice.which); break; }
+        plug_in(e.gdevice.which);
     } else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) {
         for (auto& p : players) if (p.pad && SDL_GetGamepadID(p.pad) == e.gdevice.which) { SDL_CloseGamepad(p.pad); p.pad = nullptr; }
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {

@@ -17,7 +17,9 @@ if(NOT WIN32)
   add_executable(dukebox-boot tools/boot/main.cpp)
   target_link_libraries(dukebox-boot PRIVATE duke_app ${CMAKE_DL_LIBS})
 endif()
-# Not part of a port: cmake --build BUILD --target dukebox-test-threads
+# Not part of a port: cmake --build BUILD --target dukebox-test-threads dukebox-test-input
 add_executable(dukebox-test-threads EXCLUDE_FROM_ALL tests/threads.cpp)
 target_include_directories(dukebox-test-threads PRIVATE runtime/src)
 target_link_libraries(dukebox-test-threads PRIVATE duke_runtime)
+add_executable(dukebox-test-input EXCLUDE_FROM_ALL tests/input.cpp)
+target_link_libraries(dukebox-test-input PRIVATE duke_input)

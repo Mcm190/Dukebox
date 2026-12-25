@@ -48,10 +48,12 @@ struct PipelineKey {
     u32 vertex_program; // index + 1 of a translated vertex program, 0: the fixed pipeline
     u16 blend_src, blend_dst, blend_op;
     u8 blend, color_mask, topology, wireframe, color_format, has_depth;
-    u8 pad[4];
+    u8 general;         // draws any material: `vs` and `ps` are 0 here and come from a MaterialBlock
+    u8 pad[3];
     bool operator==(const PipelineKey& o) const { return memcmp(this, &o, sizeof *this) == 0; }
 };
 static_assert(std::has_unique_object_representations_v<PipelineKey>);
+struct MaterialBlock { u32 vs[10], missing, pad, ps[52]; };  // a key's constants, as the general shaders read them
 
 struct SamplerKey {
     u8 u, v, w, mag, min, mip, aniso, max_mip;
@@ -136,6 +138,7 @@ Frame* frame_begin();              // an empty frame; waits while too many are o
 void frame_submit(Frame* f);
 void* frame_alloc(Frame* f, u32 bytes, u32 align, BufferRef* ref);
 bool vertex_format_supported(VertexFormat f);
+void pipeline_wanted(const PipelineKey& k);  // a draw will use it: made in the background unless it is there
 struct ShaderInfo { u64 hash; const u32* code; size_t bytes; };
 void set_vertex_programs(std::vector<ShaderInfo> programs);
 

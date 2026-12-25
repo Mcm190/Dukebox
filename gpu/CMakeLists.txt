@@ -10,10 +10,15 @@ FetchContent_MakeAvailable(vulkan_headers volk vma xxhash)
 
 set(_dir ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${_dir})
-foreach(s fixed.vert pixel.frag screen.vert screen.frag)
-  string(REPLACE "." "_" n ${s})
+foreach(s fixed.vert pixel.frag screen.vert screen.frag general:fixed.vert general:pixel.frag)
+  string(REGEX REPLACE "[:.]" "_" n ${s})
+  set(_define)
+  if(s MATCHES "^general:(.*)")  # the same source, reading the material while drawing
+    set(s ${CMAKE_MATCH_1})
+    set(_define -DGENERAL)
+  endif()
   add_custom_command(OUTPUT ${_dir}/${n}.h
-    COMMAND ${DUKE_GLSLANG} -V --target-env vulkan1.3 -x -o ${_dir}/${n}.inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}
+    COMMAND ${DUKE_GLSLANG} -V --target-env vulkan1.3 ${_define} -x -o ${_dir}/${n}.inc ${CMAKE_CURRENT_SOURCE_DIR}/shaders/${s}
     COMMAND ${CMAKE_COMMAND} -DIN=${_dir}/${n}.inc -DOUT=${_dir}/${n}.h -DNAME=${n} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/spirv.cmake
     DEPENDS shaders/${s} shaders/common.glsl cmake/spirv.cmake VERBATIM)
   list(APPEND _headers ${_dir}/${n}.h)

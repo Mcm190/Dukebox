@@ -1,7 +1,13 @@
 #version 450
 // Direct3D 8's pixel pipeline: texture stage states, or a pixel shader definition (register combiners). The
 // definition's words are specialization constants: the driver folds them, and what is left is just the arithmetic.
+// With GENERAL they are read while drawing instead, after the vertex shader's: see fixed.vert.
+#ifdef GENERAL
+layout(set = 0, binding = 3, std140) uniform Material { uvec4 word[16]; } material;
+#define S(id, name) uint name = material.word[(id + 12) >> 2][(id + 12) & 3];
+#else
 #define S(id, name) layout(constant_id = id) const uint name = 0;
+#endif
 S(0, COMBINERS)                      // 0: texture stage states, 1: a pixel shader definition
 S(1, TEXMODES)                       // 5 bits per stage
 S(2, ALPHA_FUNC)                     // 0 always, else GL's comparison number - 0x1FF (1 never .. 8 always)
