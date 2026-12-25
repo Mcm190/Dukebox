@@ -220,6 +220,13 @@ u32 wait(const std::vector<u32>& objects, bool all, bool alertable, u64 timeout)
 }
 
 // ---- threads ----
+// Not __builtin_setjmp: for Windows, clang 22 stores a frame pointer that is not the one the function uses, so after
+// the jump its locals are somewhere else. The null frame tells Windows' longjmp to go straight there, without unwinding.
+#ifdef _WIN32
+#define SET_WAY_OUT(b) _setjmp(b, nullptr)
+#else
+#define SET_WAY_OUT(b) _setjmp(b)
+#endif
 static void thread_main(Thread* t) {
     self = t;
     {
@@ -228,7 +235,7 @@ static void thread_main(Thread* t) {
         t->go = false;
     }
     // A thread may end from deep inside the game's code; it comes back here so that the host thread ends as usual.
-    if (!__builtin_setjmp(t->way_out)) {
+    if (!SET_WAY_OUT(t->way_out)) {
         guest_call(&t->c, t->start, {t->arg1, t->arg2});
         end_thread(t->c.r[DUKE_EAX]);
     }
@@ -299,7 +306,7 @@ void end_thread(u32 status) {
     if (threads.empty()) stop();
     graves.push_back(t);
     block();
-    __builtin_longjmp(t->way_out, 1);
+    std::longjmp(t->way_out, 1);
 }
 
 int resume_thread(Thread* t) {
