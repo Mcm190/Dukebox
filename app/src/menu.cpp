@@ -243,14 +243,16 @@ void Menu::graphics() {
     if (port_.draw_distance)
         choice("draw_distance", "Draw distance", {{"1", "Original"}, {"2", "2x"}, {"3", "3x"}}, "1", "How far away the city is drawn. Traffic and people appear where they always did.");
     choice("filtering", "Texture filter", {{"original", "Original"}, {"16", "Sharp (16x)"}}, "16", "Sharp keeps roads and walls clear when seen at a slant. It costs next to nothing.");
+    choice("flat_art", "Menu artwork", {{"original", "Original"}, {"smooth", "Smooth"}}, "smooth", "The game's menus, letters and HUD were drawn for the console's 640 x 480 pixels. Smooth rounds off their steps on finer pictures. Original shows every pixel as a block.");
 #ifdef _WIN32
-    choice("present_with", "Shown with", {{"vulkan", "Vulkan"}, {"d3d12", "DirectX 12"}}, "vulkan", "What puts the finished pictures on the screen. The game is drawn with Vulkan either way; DirectX 12 can work better with variable refresh rates, overlays and capture programs.\n\nCounts from the next start of the game.");
+    choice("present_with", "Shown with", {{"vulkan", "Vulkan"}, {"d3d12", "DirectX 12"}}, "vulkan", "What puts the finished pictures on the screen. The game is drawn with Vulkan either way; DirectX 12 can work better with variable refresh rates, overlays and capture programs, but it adds a copy and a wait to every picture: on a slow PC, stay with Vulkan.\n\nCounts from the next start of the game.");
 #endif
     toggle("vsync", "V-Sync", true, "On: each picture is shown whole. Off: a little less delay, but the picture may tear.");
 }
 
 void Menu::sound() {
     slider("volume", "Volume", 0, 100, 5, 100, "Of everything the game plays.");
+    slider("music", "Music", 0, 300, 10, port_.music_volume, "Of the music and the films, next to everything else. 100 % is how loud the game itself plays them.");
     toggle("reverb", "Reverb", true, "The echo that the console's sound chip added in tunnels and halls.");
     choice("clip", "Loud sounds", {{"hard", "As on console"}, {"soft", "Softened"}}, "soft", "When too much plays at once, the console's mix is cut off, which crackles. Softened rounds the peaks off instead.");
 }

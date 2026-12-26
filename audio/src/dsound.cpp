@@ -53,6 +53,8 @@ struct Voice {
     float inside = 360, outside = 360, cone_volume = 0, min = 1, max = 1e9f, rolloff = 1;
     std::vector<float> curve;
     float direct = 0, direct_hf = 0, room = 0, room_hf = 0;
+    // Stereo that goes round in a buffer of its own is a stream from the disc: music, or the sound of a film.
+    bool streamed() const { return !spatial && owned && channels == 2 && looping; }
     // mixer
     float gain[2][3] = {};                 // per source channel: left, right, reverb
     bool fresh = true;
@@ -231,7 +233,8 @@ void mix_voice(Voice& v, float* out, float* wet, int n) {
     targets_of(v, want, &pitch, &muffle);
     const float env = envelope(v);
     if (v.released && env <= 0.0005f) { stop(v); v.pos = 0; return; }
-    for (auto& c : want) for (float& g : c) g *= env;
+    const float loud = env * (v.streamed() ? settings.music.load() : 1);
+    for (auto& c : want) for (float& g : c) g *= loud;
     if (v.fresh) { memcpy(v.gain, want, sizeof want); v.fresh = false; }
     const u32 total = v.samples(v.bytes);
     if (!total) { stop(v); return; }

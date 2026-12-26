@@ -39,6 +39,7 @@
 #include "options.h"
 #include "overlay.h"
 #include "paths.h"
+#include "ui.h"
 
 namespace duke::app {
 namespace fs = std::filesystem;
@@ -80,8 +81,10 @@ void apply(const Settings& s, const PortInfo& port) {
     const std::string fps = s.get("fps", "auto");
     gpu::settings.in_between = fps == "120" ? 2 : fps == "60" ? 0 : 1;
     gpu::settings.vsync = s.get_bool("vsync", true);
+    gpu::settings.smooth_art = s.get("flat_art", "smooth") != "original";
     gpu::settings.anisotropy = s.get("filtering", "16") == "original" ? 1 : 16;
     audio::settings.volume = float(volume_of(s, "volume", 100, 0, 100)) / 100;
+    audio::settings.music = float(volume_of(s, "music", port.music_volume, 0, 300)) / 100;
     audio::settings.reverb = s.get_bool("reverb", true);
     audio::settings.soft_clip = s.get("clip", "soft") != "hard";
     input::settings.rumble = float(volume_of(s, "rumble", 100, 0, 100)) / 100;
@@ -157,6 +160,52 @@ struct Counter {
     }
 };
 
+// What earlier sessions drew with is all to be compiled again after a change of the graphics driver. The game waits for
+// that behind a picture of how far it is. False: the window was closed.
+bool prepare_graphics(SDL_Window* window, const PortInfo& port, const fs::path& program_dir) {
+    const u64 start = SDL_GetTicks();
+    Ui ui;
+    bool ready = false, skip = false, shown = false;
+    for (gpu::Preparing p = gpu::preparing(); p.done < p.total && !skip; p = gpu::preparing()) {
+        for (SDL_Event e; SDL_PollEvent(&e);) {
+            if (e.type == SDL_EVENT_QUIT) return false;
+            if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) skip = shown;
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) input::event(e);
+        }
+        if (SDL_GetTicks() - start > 400) {  // when all is there from the last time, nothing is to be seen
+            if (!ready) {
+                std::string e;
+                ui.theme.load(str(program_dir / "ui" / "theme.toml"));
+                if (!ui.canvas.load_fonts(str(program_dir / "ui" / "fonts"), &e)) log("%s", e.c_str());
+                ready = true;
+            }
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window, &w, &h);
+            if (w > 0 && h > 0) {
+                Canvas& c = ui.canvas;
+                const Theme& t = ui.theme;
+                c.begin(w, h, std::max(0.5f, float(h) / 720));
+                c.fill({0, 0, 0, 1});
+                const Box bar{c.width() / 2 - 210, c.height() / 2 - 3, 420, 6};
+                c.centred({0, bar.y - 62, c.width(), 40}, "Preparing the graphics", 22, {1, 1, 1}, Weight::Bold);
+                c.box(bar, {1, 1, 1, 0.2f}, 3);
+                c.box({bar.x, bar.y, std::max(6.0f, bar.w * float(p.done) / float(p.total)), bar.h}, t.accent, 3);
+                c.centred({0, bar.y + 22, c.width(), 24}, "Only on the first start and after a change of the graphics driver. It keeps the game from stuttering later.", 14, {1, 1, 1, 0.7f});
+                c.centred({0, bar.y + 50, c.width(), 24}, "Press any button to start now", 14, {1, 1, 1, 0.45f});
+                gpu::set_overlay(0, c.pixels(), w, h);
+                gpu::show_overlays();
+                shown = true;
+            }
+        }
+        SDL_Delay(30);
+    }
+    if (!shown) return true;
+    log("graphics: prepared in %.1f s%s", double(SDL_GetTicks() - start) / 1000, skip ? ", not all of it" : "");
+    gpu::set_overlay(0, {}, 0, 0);
+    if (!skip) gpu::save_materials();
+    return true;
+}
+
 int run_game(const Args& args, const PortInfo& port, Settings& settings, const fs::path& program_dir, const fs::path& data, const fs::path& library, const GameInfo& info, const std::string& image) {
     auto failed = [&](const std::string& why) {
         log("%s", why.c_str());
@@ -222,10 +271,11 @@ int run_game(const Args& args, const PortInfo& port, Settings& settings, const f
         },
         [&] { input::set_bindings(load_controls(port, data)); },
         [&] { quit = true; }});
+    if (!prepare_graphics(window, port, program_dir)) { gpu::shutdown(); leave(0); }
     Counter counter;
     std::thread([&] { run(p); log("the game ended"); quit = true; }).detach();
 
-    u64 moved = 0, resized = 0;
+    u64 moved = 0, resized = 0, kept = SDL_GetTicks();
     bool cursor = true;
     while (!quit) {
         // Woken by events, and often enough for the mouse and controllers to feel immediate.
@@ -253,6 +303,7 @@ int run_game(const Args& args, const PortInfo& port, Settings& settings, const f
             else if (ev.type == SDL_EVENT_GAMEPAD_ADDED || ev.type == SDL_EVENT_GAMEPAD_REMOVED) input::event(ev);
         }
         if (resized && SDL_GetTicks() - resized > 150) { resized = 0; match_window(window, settings); }  // once it has settled
+        if (SDL_GetTicks() - kept > 60000) { kept = SDL_GetTicks(); gpu::save_materials(); }  // should the game not end as it should
         input::update();
         overlay.update(window);
         counter.tick(window, settings.get_bool("show_fps", false));

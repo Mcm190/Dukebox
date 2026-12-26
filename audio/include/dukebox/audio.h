@@ -10,6 +10,7 @@ namespace duke::audio {
 
 struct Settings {
     std::atomic<float> volume{1};   // 0 to 1
+    std::atomic<float> music{1};    // on top of that, for music and films: 1 as the game plays them, more is louder
     std::atomic<bool> muted{false};
     std::atomic<bool> reverb{true};
     std::atomic<bool> soft_clip{true};  // round off what is too loud instead of cutting it

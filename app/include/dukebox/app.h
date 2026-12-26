@@ -46,6 +46,7 @@ struct PortInfo {
     bool hud_edges = false;      // the port says which draws belong to the screen's edges (gpu::hud_place)
     bool draw_distance = false;  // the port reads the setting `draw_distance` (1 to 3)
     bool mouse_steering = false; // offer mouse movement as the left stick
+    int music_volume = 100;      // where the setting `music` starts, in percent of what the game itself plays
     const char* controls[input::kControls] = {};  // what a control does in this game, or null
     const unsigned char* icon = nullptr;          // PNG
     unsigned icon_size = 0;

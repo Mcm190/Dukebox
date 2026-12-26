@@ -169,7 +169,9 @@ Mat4 screen_to_clip(float ox, float oy) {
     const float w = current_target.color.width ? current_target.color.width : 640, h = current_target.color.height ? current_target.color.height : 480;
     return {{2 / w, 0, 0, 0, 0, 2 / h, 0, 0, 0, 0, 1 / z_scale(), 0, ox * 2 / w - 1, oy * 2 / h - 1, 0, 1}};
 }
-constexpr float kPixelCentre = 0.5f;  // Direct3D 8 puts pixel centres on whole numbers
+// Direct3D 8 puts pixel centres on whole numbers, Vulkan between them. On a finer picture the half pixel would be a
+// visible strip at the top and left that nothing covers.
+float pixel_centre() { return settings.render_scale > 1 ? 0.0f : 0.5f; }
 
 // ---- vertex layouts ----
 Layout decode_fvf(u32 fvf) {
@@ -472,6 +474,84 @@ int place_of(const Layout& l, const Source* src, u32 first, u32 last) {
     return kPlaceCentre;
 }
 
+// A flat picture that the game shows texel by texel, on a finer screen: says which texels the console showed, and
+// shifts the copied texture coordinates so that each lies in the middle of what was its pixel. The console took the
+// texel under each pixel's corner, which for pictures stored upside down is one further than the edges say.
+bool smooth_art(const Layout& l, const Source* src, const std::vector<u32>& indices, u32 first, Draw* dr, const PipelineKey& k, PixelBlock* p) {
+    TextureRef& t = dr->texture[0];
+    const float scale = settings.render_scale;
+    if (scale <= 1 || !settings.smooth_art || t.kind != TextureRef::Texture || t.dims != 2 || t.sampler.mag || t.sampler.mip) return false;
+    if ((k.ps[1] & 31) != 1 || indices.size() < 4 || indices.size() > 6 || (k.vs[6] & 0xFF) || k.vs[9] >> 9 & 1) return false;
+    const Layout::Attr &pos = l.a[0], &tex = l.a[9];
+    const auto& uv = k.attr[9];
+    if (tex.type != 2 || tex.size < 2 || tex.size > 3 || uv.format < VertexFormat::Float2 || uv.format > VertexFormat::Float4) return false;
+    TextureInfo info;
+    const u32 res = d.texture_res[0];
+    if (!texture_info(d.is_switched[0] ? d.switched[0][0] : r32(res + 4), d.is_switched[0] ? d.switched[0][1] : r32(res + 12), r32(res + 16), &info)) return false;
+    const float size[2] = {float(info.width), float(info.height)};
+    // Four corners of a rectangle, the texture not turned
+    struct Corner { u32 index; float at[2], uv[2]; } c[4];
+    u32 n = 0;
+    float w = 0, low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
+    for (u32 i : indices) {
+        if (std::any_of(c, c + n, [&](auto& o) { return o.index == i; })) continue;
+        if (n == 4) return false;
+        const u8 *a = src[pos.stream].base + size_t(i) * src[pos.stream].stride + pos.offset, *b = src[tex.stream].base + size_t(i) * src[tex.stream].stride + tex.offset;
+        const float rhw = rd_float(a + 12);
+        if (n && rhw != w) return false;
+        w = rhw;
+        c[n] = {i, {rd_float(a), rd_float(a + 4)}, {rd_float(b) * p->scale[0][0] * size[0], rd_float(b + 4) * p->scale[0][1] * size[1]}};
+        for (int j = 0; j < 2; j++) { low[j] = std::min(low[j], c[n].at[j]); high[j] = std::max(high[j], c[n].at[j]); }
+        n++;
+    }
+    if (n != 4) return false;
+    float start[2], step[2], larger = 1e9f;
+    for (int j = 0; j < 2; j++) {
+        float t0 = 0, t1 = 0;
+        int seen = 0;
+        for (auto& v : c) {
+            const bool is_low = v.at[j] == low[j];
+            if (!is_low && v.at[j] != high[j]) return false;
+            float& to = is_low ? t0 : t1;
+            if (seen & (is_low ? 1 : 2)) { if (std::abs(to - v.uv[j]) > 0.01f) return false; }
+            to = v.uv[j];
+            seen |= is_low ? 1 : 2;
+        }
+        if (seen != 3) return false;
+        const float per_pixel = (t1 - t0) / (high[j] - low[j]);
+        if (std::abs(per_pixel) < 1e-4f || std::abs(per_pixel) > 1.5f) return false;
+        // The texels under the first and the last of the console's pixels
+        const float a = std::ceil(low[j]), b = std::max(a, std::ceil(high[j]) - 1);
+        auto texel = [&](float x) { return std::clamp(std::floor(t0 + (x - low[j]) * per_pixel + 0.01f), 0.0f, size[j] - 1); };
+        const float ta = texel(a), tb = texel(b);
+        p->art[j] = std::min(ta, tb); p->art[2 + j] = std::max(ta, tb);
+        // Texel by texel they line up exactly; drawn larger or smaller only the direction counts.
+        step[j] = std::abs(std::abs(per_pixel) - 1) < 0.02f ? per_pixel : (per_pixel < 0 ? -1.0f : 1.0f) * (std::abs(tb - ta) + 1) / (high[j] - low[j]);
+        start[j] = std::abs(std::abs(per_pixel) - 1) < 0.02f ? ta + 0.5f + (low[j] - a - 0.5f) * per_pixel : per_pixel < 0 ? ta + 1 : ta;
+        larger = std::min(larger, scale / std::abs(per_pixel));
+    }
+    BufferRef& r = dr->stream[uv.stream];
+    if (src[tex.stream].key) {  // other draws may use the same copy
+        const u32 bytes = 4 * k.stride[uv.stream], from = std::min({c[0].index, c[1].index, c[2].index, c[3].index}) - first;
+        if (std::max({c[0].index, c[1].index, c[2].index, c[3].index}) - first - from > 3) return false;
+        BufferRef own;
+        void* copy = frame_alloc(frame, (from + 4) * k.stride[uv.stream] + 16, 16, &own);
+        memcpy(static_cast<u8*>(copy) + size_t(from) * k.stride[uv.stream], frame->chunks[r.chunk].map + r.offset + size_t(from) * k.stride[uv.stream], bytes);
+        r = own;
+    }
+    for (auto& v : c) {
+        u8* to = frame->chunks[r.chunk].map + r.offset + size_t(v.index - first) * k.stride[uv.stream] + uv.offset;
+        for (int j = 0; j < 2; j++) {
+            const float q = (start[j] + (v.at[j] - low[j]) * step[j]) / size[j] / p->scale[0][j];
+            memcpy(to + 4 * j, &q, 4);
+        }
+    }
+    p->art_size[0] = size[0]; p->art_size[1] = size[1];
+    p->art_size[2] = std::clamp(0.6f * larger, 1.4f, 6.0f);
+    t.sampler.mag = t.sampler.min = 1;
+    return true;
+}
+
 void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& indices, int topology, u64 identity) {
     if (indices.empty() || topology < 0 || !d.rt) return;
     if (l.program) { once("a vertex program is used: not translated yet, its draws are missing"); return; }
@@ -508,6 +588,7 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
     k.vs[5] = fog ? rs(dFogTableMode) & 3 : 0;
 
     TransformBlock x{};
+    const float centre = pixel_centre();
     if (!screen) {
         Mat4 to_screen;
         if (d.direct) {
@@ -518,11 +599,11 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
             const Mat4 pv = d.projection * viewport_matrix();
             to_screen = blend ? pv : x.modelview[0] * pv;
         }
-        x.clip = to_screen * screen_to_clip(float(d.vp.x) + kPixelCentre + d.off_x, float(d.vp.y) + kPixelCentre + d.off_y);
+        x.clip = to_screen * screen_to_clip(float(d.vp.x) + centre + d.off_x, float(d.vp.y) + centre + d.off_y);
     }
     const float tw = current_target.color.width, th = current_target.color.height;
     x.screen[0] = 2 / tw; x.screen[1] = 2 / th;
-    x.screen[2] = 2 * (kPixelCentre + d.off_x) / tw - 1; x.screen[3] = 2 * (kPixelCentre + d.off_y) / th - 1;
+    x.screen[2] = 2 * (centre + d.off_x) / tw - 1; x.screen[3] = 2 * (centre + d.off_y) / th - 1;
     x.view[0] = 1; x.view[1] = float(place_of(l, src, first, last)); x.view[2] = 1; x.view[3] = std::max(1.0f, rsf(dPointSize));
 
     // pixels
@@ -584,6 +665,7 @@ void draw(u32 prim, const Layout& l, const Source* src, const std::vector<u32>& 
         color4(p.factor, rx(xTextureFactor));
     }
     color4(p.fog_color, rx(xFogColor));
+    if (screen && smooth_art(l, src, indices, first, &dr, k, &p)) k.ps[3] |= kSmoothArt;
 
     // the output
     k.color_format = current_target.color.format;
@@ -660,6 +742,7 @@ void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Sour
         std::fprintf(dump, "  factor %.2f %.2f %.2f %.2f\n", p.factor[0], p.factor[1], p.factor[2], p.factor[3]);
     }
     for (int s = 0; s < 4; s++) if (dr.texture[s].kind) std::fprintf(dump, "  texture %d: %s %X, %d sides, format %X size %X at %X\n", s, dr.texture[s].kind == TextureRef::Target ? "target" : "id", dr.texture[s].id, dr.texture[s].dims, r32(d.texture_res[s] + 12), r32(d.texture_res[s] + 16), r32(d.texture_res[s] + 4));
+    for (int s = 0; s < 4; s++) if (dr.texture[s].kind) std::fprintf(dump, "  sampler %d: mag %d min %d mip %d aniso %d, address %d %d\n", s, dr.texture[s].sampler.mag, dr.texture[s].sampler.min, dr.texture[s].sampler.mip, dr.texture[s].sampler.aniso, dr.texture[s].sampler.u, dr.texture[s].sampler.v);
     std::fprintf(dump, "  mix %d (%X %X %X), alpha test %u ref %.0f, colour mask %X, z %d%d func %d, stencil %d, cull %d, scissor %d %d %d %d\n", k.blend, k.blend_src, k.blend_dst, k.blend_op, k.ps[2], p.misc[0], k.color_mask, dr.ds.test, dr.ds.write, dr.ds.func, dr.ds.stencil, dr.ds.cull, dr.scissor[0], dr.scissor[1], dr.scissor[2], dr.scissor[3]);
     if (l.program) std::fprintf(dump, "  vertex program\n");
     float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
@@ -677,6 +760,13 @@ void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Sour
             for (int j = 0; j < 2; j++) { low[j] = std::min(low[j], s[j]); high[j] = std::max(high[j], s[j]); }
         }
         std::fprintf(dump, "  from %.1f %.1f to %.1f %.1f\n", low[0], low[1], high[0], high[1]);
+        if (const Layout::Attr& t = l.a[9]; t.type == 2 && t.size >= 2 && t.stream < 16 && src[t.stream].base)
+            for (size_t n = 0; n < std::min<size_t>(indices.size(), 6); n++) {
+                float v[4] = {0, 0, 0, 1}, q[2];
+                memcpy(v, src[a.stream].base + size_t(indices[n]) * src[a.stream].stride + a.offset, std::min(a.size, 4u) * 4);
+                memcpy(q, src[t.stream].base + size_t(indices[n]) * src[t.stream].stride + t.offset, 8);
+                std::fprintf(dump, "  vertex %.3f %.3f %.3f w %.4f, texture %.5f %.5f\n", v[0], v[1], v[2], v[3], q[0], q[1]);
+            }
     }
     for (int i : {3, 4}) if (const Layout::Attr& c = l.a[i]; c.size && c.stream < 16 && src[c.stream].base && c.type == 0) {
         u32 v; memcpy(&v, src[c.stream].base + size_t(indices[0]) * src[c.stream].stride + c.offset, 4);

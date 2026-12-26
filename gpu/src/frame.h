@@ -35,9 +35,12 @@ struct LightBlock {
 struct PixelBlock {
     float c0[8][4], c1[8][4], final0[4], final1[4], factor[4], fog_color[4];
     float scale[4][4], bump[4][4], luminance[4][4], misc[4];
+    float art[4], art_size[4];  // with kSmoothArt: the first and last texel of texture 0 that show, its size, how much larger it is drawn
 };
 
 enum class VertexFormat : u8 { None, Float1, Float2, Float3, Float4, Color, Ubyte4, Short1N, Short2N, Short4N, Short1, Short2, Short4 };
+
+constexpr u32 kSmoothArt = 16;  // in ps[3]
 
 // Everything a Vulkan pipeline is built from. Plain bytes: compared and hashed as such.
 struct PipelineKey {

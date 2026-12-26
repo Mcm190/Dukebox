@@ -11,7 +11,7 @@ layout(set = 0, binding = 3, std140) uniform Material { uvec4 word[16]; } materi
 S(0, COMBINERS)                      // 0: texture stage states, 1: a pixel shader definition
 S(1, TEXMODES)                       // 5 bits per stage
 S(2, ALPHA_FUNC)                     // 0 always, else GL's comparison number - 0x1FF (1 never .. 8 always)
-S(3, FLAGS)                          // 1 fog, 2 add specular, 4 flat, 8 depth from w
+S(3, FLAGS)                          // 1 fog, 2 add specular, 4 flat, 8 depth from w, 16 smooth art
 S(4, ALPHA_KILL)                     // per stage
 // Texture stage states: op, arg0 << 5, arg1 << 11, arg2 << 17, result is TEMP << 23
 S(5, C0) S(6, C1) S(7, C2) S(8, C3) S(9, A0) S(10, A1) S(11, A2) S(12, A3)
@@ -41,6 +41,8 @@ layout(set = 0, binding = 2, std140) uniform Pixel {
     vec4 bump[4];        // 2x2 matrix
     vec4 luminance[4];   // scale, offset
     vec4 misc;           // alpha reference, 1 / far for w depth
+    vec4 art;            // smooth art: the first and last texel that show
+    vec4 art_size;       // the texture's size, how much larger than on the console it is drawn
 } px;
 layout(set = 1, binding = 0) uniform sampler2D tex2d[4];
 layout(set = 1, binding = 4) uniform sampler3D tex3d[4];
@@ -48,11 +50,37 @@ layout(set = 1, binding = 8) uniform samplerCube texcube[4];
 
 vec4 r[16];  // 0 zero, 1 C0, 2 C1, 3 fog, 4 V0, 5 V1, 8-11 T0-T3, 12 R0, 13 R1, 14 V1+R0, 15 E*F
 
+// Flat pictures and letters were made for one pixel of the console's screen per texel. Enlarged, a wide filter rounds
+// their steps off, and stretching the result back to what lies around each pixel makes the edges sharp again.
+vec4 smooth_art(vec2 uv) {
+    const vec2 size = vec2(textureSize(tex2d[0], 0));
+    if (size.x > px.art_size.x) {  // a finer one from a texture pack
+        const vec2 half_texel = 0.5 / size;
+        return texture(tex2d[0], clamp(uv, px.art.xy / px.art_size.xy + half_texel, (px.art.zw + 1.0) / px.art_size.xy - half_texel));
+    }
+    const vec2 at = uv * size;
+    const ivec2 first = ivec2(px.art.xy), last = ivec2(px.art.zw), i = clamp(ivec2(floor(at)), first, last);
+    const vec2 f = clamp(at - vec2(i) - 0.5, -0.5, 0.5);
+    const vec2 w[3] = vec2[3](0.5 * (0.5 - f) * (0.5 - f), 0.75 - f * f, 0.5 * (0.5 + f) * (0.5 + f));
+    vec4 sum = vec4(0), low = vec4(1), high = vec4(0);
+    for (int y = 0; y < 3; y++) for (int x = 0; x < 3; x++) {
+        vec4 c = texelFetch(tex2d[0], clamp(i + ivec2(x - 1, y - 1), first, last), 0);
+        c.rgb *= c.a;
+        sum += c * w[x].x * w[y].y;
+        low = min(low, c);
+        high = max(high, c);
+    }
+    const vec4 range = max(high - low, 1.0 / 1024.0);
+    vec4 c = low + range * clamp(((sum - low) / range - 0.5) * px.art_size.z + 0.5, 0.0, 1.0);
+    if (c.a > 0.0) c.rgb = min(c.rgb / c.a, 1.0);
+    return c;
+}
+
 vec4 fetch(uint mode, int i, vec4 t, vec4 from, vec3 dots) {
     vec4 c = vec4(0, 0, 0, 1);
     if (mode == 0u) return c;
     const float q = t.w;
-    if (mode == 1u) c = texture(tex2d[i], t.xy / q * px.scale[i].xy);
+    if (mode == 1u) c = i == 0 && (FLAGS & 16u) != 0u ? smooth_art(t.xy / q * px.scale[0].xy) : texture(tex2d[i], t.xy / q * px.scale[i].xy);
     else if (mode == 2u) c = texture(tex3d[i], t.xyz / q);
     else if (mode == 3u) c = texture(texcube[i], t.xyz);
     else if (mode == 4u) return clamp(t, 0.0, 1.0);

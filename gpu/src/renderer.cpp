@@ -43,7 +43,7 @@ int (*hud_place_box)(float, float, float, float) = nullptr;
 
 namespace {
 constexpr int kFrames = 5;  // one on the card, one being recorded, one being described, and room to fall behind a little
-constexpr char kStatesMagic[] = "DUKEST01";  // changes with PipelineKey or the shaders' constants
+constexpr char kStatesMagic[] = "DUKEST02";  // changes with PipelineKey or the shaders' constants
 constexpr VkFormat kColor = VK_FORMAT_B8G8R8A8_UNORM, kDepth = VK_FORMAT_D32_SFLOAT_S8_UINT;
 
 struct Buffer { VkBuffer buffer = VK_NULL_HANDLE; VmaAllocation memory = nullptr; u8* map = nullptr; VkDeviceSize size = 0; };
@@ -109,6 +109,7 @@ std::deque<PipelineKey> pipelines_wanted;
 std::vector<PipelineKey> pipeline_keys;  // everything used so far, for the next start
 struct { double total = 0, longest = 0; } making;  // ms
 std::vector<std::thread> makers;
+u32 prepared_total;                      // materials asked for at the start
 u64 general_frames;                      // drawn with a general shader somewhere
 std::unordered_map<u64, VkSampler> samplers;
 std::unordered_map<u32, Texture> textures;
@@ -154,7 +155,14 @@ VkSampler screen_sampler;
 
 bool check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return true;
-    if (r == VK_ERROR_DEVICE_LOST) fatal("The graphics card stopped responding (%s).", what);
+    if (r == VK_ERROR_DEVICE_LOST) {
+        {
+            std::unique_lock l(mutex, std::try_to_lock);  // whoever holds it may be where this came from
+            log("graphics: lost after %llu frames, shown with %s, %.2f times the console's resolution, %u draws, %.1f ms a picture on the card", (unsigned long long)totals.frames, shown_with(), double(settings.render_scale.load()), totals.draws, double(totals.gpu_ms));
+        }
+        if (flip) fatal("The graphics card stopped responding (%s).\n\nPlease choose Vulkan for \"Shown with\" in the graphics options, and see if there is a newer graphics driver.", what);
+        fatal("The graphics card stopped responding (%s).\n\nA newer graphics driver may help, or a lower resolution.", what);
+    }
     log("vulkan: %s failed (%d)", what, int(r));
     return false;
 }
@@ -420,12 +428,13 @@ VkPipeline pipeline_if_made(PipelineKey k) {
     auto i = pipelines.find(h);
     return i == pipelines.end() ? VK_NULL_HANDLE : i->second;
 }
-void make_pipelines() {  // a maker
+void make_pipelines(bool helps) {  // a maker; one that helps goes when what was asked for at the start is done
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
     for (;;) {
         PipelineKey k;
         {
             std::unique_lock l(pipeline_lock);
+            if (helps && pipelines_wanted.empty()) return;
             pipeline_news.wait(l, [] { return quit || !pipelines_wanted.empty(); });
             if (quit) return;
             k = pipelines_wanted.front();
@@ -1292,6 +1301,7 @@ void warm_up() {
     }
     std::lock_guard l(pipeline_lock);
     for (auto& k : keys) if (pipelines_asked.insert(name_of(k)).second) pipelines_wanted.push_back(k);
+    prepared_total = u32(pipelines_wanted.size());
 }
 }  // namespace
 
@@ -1349,7 +1359,10 @@ bool start(SDL_Window* w, std::string* error) {
         }
     }
     if (best < 0) return fail("No graphics card with Vulkan 1.3 was found.");
-    log("graphics: %s, Vulkan %u.%u", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion));
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 more{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+    vkGetPhysicalDeviceProperties2(physical_device, &more);
+    log("graphics: %s, Vulkan %u.%u, driver %s %s", props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), driver.driverName, driver.driverInfo);
 
     VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}, f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have13}, f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
@@ -1508,7 +1521,8 @@ bool start(SDL_Window* w, std::string* error) {
         vkQueueWaitIdle(queue);
     }
     warm_up();
-    for (unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 12u); n--;) makers.emplace_back(make_pipelines);
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency()), always = std::clamp(cores / 2, 1u, 12u);
+    for (unsigned n = 0; n < std::max(always, std::min(cores, 16u)); n++) makers.emplace_back(make_pipelines, n >= always);
     worker = std::thread(render_loop);
     return true;
 }
@@ -1523,18 +1537,41 @@ void shutdown() {
     log("graphics: %zu materials made in %.1f s, the longest in %.0f ms; %llu of %llu frames used the general shaders", pipelines.size(), making.total / 1000, making.longest, (unsigned long long)general_frames, (unsigned long long)totals.frames);
     vkDeviceWaitIdle(device);
     if (flip) { drop_swapchain(); flip.reset(); }
-    if (!cache_path().empty()) {
-        if (FILE* out = open_file(cache_path("states.bin"), "wb")) {
-            std::fwrite(kStatesMagic, 1, 8, out);
-            std::fwrite(pipeline_keys.data(), sizeof(PipelineKey), pipeline_keys.size(), out);
-            std::fclose(out);
-        }
-        size_t n = 0;
-        vkGetPipelineCacheData(device, pipeline_cache, &n, nullptr);
-        std::vector<u8> b(n);
-        if (vkGetPipelineCacheData(device, pipeline_cache, &n, b.data()) == VK_SUCCESS)
-            if (FILE* out = open_file(cache_path(), "wb")) { std::fwrite(b.data(), 1, n, out); std::fclose(out); }
-    }
+    save_materials();
+}
+void save_materials() {
+    static size_t saved = 0;
+    if (cache_path().empty()) return;
+    std::vector<PipelineKey> keys;
+    { std::lock_guard l(pipeline_lock); keys = pipeline_keys; keys.insert(keys.end(), pipelines_wanted.begin(), pipelines_wanted.end()); }
+    if (keys.size() == saved) return;
+    saved = keys.size();
+    // The old file is whole until the new one is.
+    auto write = [](const std::string& path, std::initializer_list<std::pair<const void*, size_t>> parts) {
+        FILE* out = open_file(path + ".new", "wb");
+        if (!out) return;
+        bool good = true;
+        for (auto& [p, n] : parts) good &= std::fwrite(p, 1, n, out) == n;
+        if (std::fclose(out) || !good) return;
+        auto name = [](const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); };
+        std::error_code e;
+        std::filesystem::rename(name(path + ".new"), name(path), e);
+    };
+    write(cache_path("states.bin"), {{kStatesMagic, 8}, {keys.data(), keys.size() * sizeof(PipelineKey)}});
+    size_t n = 0;
+    vkGetPipelineCacheData(device, pipeline_cache, &n, nullptr);
+    std::vector<u8> b(n);
+    if (vkGetPipelineCacheData(device, pipeline_cache, &n, b.data()) == VK_SUCCESS) write(cache_path(), {{b.data(), n}});
+}
+Preparing preparing() {
+    std::lock_guard l(pipeline_lock);
+    const u32 left = u32(pipelines_wanted.size() + pipelines_begun.size());
+    return {prepared_total - std::min(left, prepared_total), prepared_total};
+}
+void show_overlays() {
+    Frame* f = frame_begin();
+    f->clear();
+    frame_submit(f);
 }
 
 Frame* frame_begin() {

@@ -15,6 +15,7 @@ struct Settings {  // everything but `validation` and `cache_dir` may change whi
     std::atomic<float> render_scale{1};     // internal resolution, as a multiple of the console's
     std::atomic<bool> vsync{true};
     std::atomic<int> anisotropy{16};        // 1: as the game asks
+    std::atomic<bool> smooth_art{true};     // round off flat pictures and letters when they are drawn larger than the console did
     std::atomic<bool> expanded{false};      // widen the view to the window's shape instead of showing 4:3
     std::atomic<float> widest{32.0f / 9};   // as far as that goes
     std::atomic<float> shape{0};            // a fixed width / height instead of the window's, 0: the window's
@@ -35,6 +36,13 @@ bool start(SDL_Window* window, std::string* error);
 void shutdown();
 // Replaces the game's Direct3D library. Call after bind_game() and before run().
 bool install_d3d8(std::string* error);
+
+// Making the materials that earlier sessions used is quick, unless the graphics driver has changed. Then it takes the whole
+// processor for a while: better before the game runs than while it does.
+struct Preparing { u32 done, total; };
+Preparing preparing();
+void show_overlays();     // a picture of nothing but the overlays, while the game does not run yet
+void save_materials();    // for the next start, when there are new ones; shutdown() does it too
 
 const char* shown_with();  // "Vulkan" or "Direct3D 12"
 

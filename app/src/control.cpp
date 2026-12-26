@@ -7,6 +7,7 @@
 //   blend NAME                  an in-between picture and the one after it, as NAMEa.png and NAMEb.png
 //   draws FILE                  describe every draw of the next frame
 //   voices                      list the sound buffers
+//   record SECONDS FILE         save what is played from now on as a WAV file
 //   explain                     log what the next in-between picture could not blend
 //   peek ADDRESS [WORDS]        print memory      poke ADDRESS WORD        change it
 //   find WORD                   list where a word is in memory
@@ -102,6 +103,18 @@ static void obey(const std::string& line) {
         if (duke::gpu::capture(&m, duke::gpu::Capture::Window)) duke::gpu::write_png(a, m);
     } else if (what == "voices") {
         duke::log("%s", duke::audio::describe().c_str());
+    } else if (what == "record") {
+        std::string file;
+        w >> file;
+        static std::vector<float> all;
+        all.clear();
+        duke::audio::record(&all);
+        std::this_thread::sleep_for(std::chrono::seconds(std::atoi(a.c_str())));
+        duke::audio::record(nullptr);
+        const u32 bytes = u32(all.size() * 4), head[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746D66, 16, 0x00020003, 48000, 48000 * 8, 0x00200008, 0x61746164, bytes};
+        std::ofstream out(path_of(file), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(head), sizeof head);
+        out.write(reinterpret_cast<const char*>(all.data()), std::streamsize(bytes));
     } else if (what == "explain") {
         duke::gpu::settings.explain = true;
     } else if (what == "blend") {  // an in-between picture and the one after it
