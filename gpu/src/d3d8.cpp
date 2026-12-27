@@ -744,6 +744,7 @@ void dump_draw(const Draw& dr, const PipelineKey& k, const Layout& l, const Sour
     for (int s = 0; s < 4; s++) if (dr.texture[s].kind) std::fprintf(dump, "  texture %d: %s %X, %d sides, format %X size %X at %X\n", s, dr.texture[s].kind == TextureRef::Target ? "target" : "id", dr.texture[s].id, dr.texture[s].dims, r32(d.texture_res[s] + 12), r32(d.texture_res[s] + 16), r32(d.texture_res[s] + 4));
     for (int s = 0; s < 4; s++) if (dr.texture[s].kind) std::fprintf(dump, "  sampler %d: mag %d min %d mip %d aniso %d, address %d %d\n", s, dr.texture[s].sampler.mag, dr.texture[s].sampler.min, dr.texture[s].sampler.mip, dr.texture[s].sampler.aniso, dr.texture[s].sampler.u, dr.texture[s].sampler.v);
     std::fprintf(dump, "  mix %d (%X %X %X), alpha test %u ref %.0f, colour mask %X, z %d%d func %d, stencil %d, cull %d, scissor %d %d %d %d\n", k.blend, k.blend_src, k.blend_dst, k.blend_op, k.ps[2], p.misc[0], k.color_mask, dr.ds.test, dr.ds.write, dr.ds.func, dr.ds.stencil, dr.ds.cull, dr.scissor[0], dr.scissor[1], dr.scissor[2], dr.scissor[3]);
+    if (dr.ds.stencil) std::fprintf(dump, "  stencil func %d ref %u mask %X write %X, fail %d, z fail %d, pass %d\n", dr.ds.sfunc, dr.ds.sref, dr.ds.smask, dr.ds.swmask, dr.ds.sfail, dr.ds.szfail, dr.ds.spass);
     if (l.program) std::fprintf(dump, "  vertex program\n");
     float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
     const Layout::Attr& a = l.a[0];
@@ -1056,6 +1057,7 @@ FN(clear) {
         k.rect[0] = r[0]; k.rect[1] = r[1]; k.rect[2] = r[2] - r[0]; k.rect[3] = r[3] - r[1];
         frame->commands.push_back({Command::Clear, u32(frame->clears.size())});
         frame->clears.push_back(k);
+        if (dump) std::fprintf(dump, "clear: flags %X, colour %08X, z %g, stencil %u, target %X, from %d %d, %d x %d\n", k.flags, k.color, double(k.z), k.stencil, current_target.color.addr, k.rect[0], k.rect[1], k.rect[2], k.rect[3]);
     }
     if (k.flags & 0xF0) target_written(current_target.color);
     if (k.flags & 3) target_written(current_target.depth);

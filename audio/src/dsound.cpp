@@ -21,6 +21,9 @@ constexpr int kRate = 48000, kBlock = 64;
 constexpr float kPi = 3.14159265f;
 constexpr int kBins = 32;
 enum Bin { FL, FR, FC, LFE, BL, BR, XFL, XFR, XBL, XBR, I3DL2 };
+constexpr int kMost = 6, kWet = kMost;  // speakers, numbered like the first bins; the reverb comes after them
+using Gains = float[2][kMost + 1];      // per channel of the source
+int speakers = 2;                       // or 6
 
 float gain_of(float millibels) { return millibels <= -9600 ? 0.0f : std::pow(10.0f, millibels / 2000.0f); }
 
@@ -56,7 +59,7 @@ struct Voice {
     // Stereo that goes round in a buffer of its own is a stream from the disc: music, or the sound of a film.
     bool streamed() const { return !spatial && owned && channels == 2 && looping; }
     // mixer
-    float gain[2][3] = {};                 // per source channel: left, right, reverb
+    Gains gain = {};
     bool fresh = true;
     s32 block = -1;                        // decoded ADPCM block
     s16 pcm[2][65] = {};
@@ -147,8 +150,12 @@ struct Reverb {
             }
             sum *= 2.0f / kLines;
             for (int i = 0; i < kLines; i++) line[i][at % kSize] = x + v[i] - sum;
-            out[s * 2] += e + late * 0.35f * (v[0] + v[2] - v[4] + v[6]);
-            out[s * 2 + 1] += pre[(at - d1 - 211) % kSize] * early + late * 0.35f * (v[1] - v[3] + v[5] + v[7]);
+            float* o = out + s * speakers;
+            o[FL] += e + late * 0.35f * (v[0] + v[2] - v[4] + v[6]);
+            o[FR] += pre[(at - d1 - 211) % kSize] * early + late * 0.35f * (v[1] - v[3] + v[5] + v[7]);
+            if (speakers == 2) continue;
+            o[BL] += late * 0.35f * (v[0] - v[2] + v[4] + v[6]);
+            o[BR] += late * 0.35f * (v[1] + v[3] - v[5] + v[7]);
         }
     }
 } reverb;
@@ -173,8 +180,20 @@ float envelope(const Voice& v) {
     return level;
 }
 
-void targets_of(const Voice& v, float (*g)[3], float* pitch, float* muffle) {
-    memset(g, 0, sizeof(float) * 6);
+// Where a sound at x to the right and z ahead is heard, between the two speakers next to it.
+void place(float x, float z, float loud, float* g) {
+    struct { float at; Bin bin; } const ring[] = {{-110, BL}, {-30, FL}, {30, FR}, {110, BR}, {250, BL}};  // degrees
+    float a = std::atan2(x, z) * 180 / kPi;
+    if (a < ring[0].at) a += 360;
+    int i = 0;
+    while (i < 3 && a > ring[i + 1].at) i++;
+    const float t = std::clamp((a - ring[i].at) / (ring[i + 1].at - ring[i].at), 0.0f, 1.0f) * kPi / 2;
+    g[ring[i].bin] += loud * std::cos(t);
+    g[ring[i + 1].bin] += loud * std::sin(t);
+}
+
+void targets_of(const Voice& v, Gains& g, float* pitch, float* muffle) {
+    memset(g, 0, sizeof g);
     *pitch = 1;
     *muffle = 0;
     const float level = v.volume - v.headroom;
@@ -197,13 +216,19 @@ void targets_of(const Voice& v, float (*g)[3], float* pitch, float* muffle) {
             const float a = 2 * std::acos(std::clamp(c, -1.0f, 1.0f)) * 180 / kPi;
             cone = v.cone_volume * std::clamp((a - v.inside) / std::max(1.0f, v.outside - v.inside), 0.0f, 1.0f);
         }
-        const float pan = d > 1e-4f ? v.position.x / d : 0, base = att * gain_of(level + cone);
+        // Closer than its near distance a sound no longer comes from one side: the voices in a car are half a metre away.
+        const float aside = std::min(1.0f, d / std::max(1e-4f, v.min)), pan = d > 1e-4f ? v.position.x / d * aside : 0, base = att * gain_of(level + cone);
         const float dry = base * gain_of(v.direct);
-        g[0][0] = dry * std::sqrt((1 - pan * 0.9f) * 0.5f);
-        g[0][1] = dry * std::sqrt((1 + pan * 0.9f) * 0.5f);
-        g[0][2] = base * gain_of(v.room);
+        if (speakers == 2) {
+            g[0][FL] = dry * std::sqrt((1 - pan * 0.9f) * 0.5f);
+            g[0][FR] = dry * std::sqrt((1 + pan * 0.9f) * 0.5f);
+        } else {
+            place(v.position.x, v.position.z, dry * aside, g[0]);
+            g[0][FC] = dry * std::sqrt(1 - aside * aside);
+        }
+        g[0][kWet] = base * gain_of(v.room);
         if (d > 1e-4f) {
-            *muffle = std::max(0.0f, -v.position.z / d) * 0.35f;
+            if (speakers == 2) *muffle = std::max(0.0f, -v.position.z / d) * 0.35f;  // there is no speaker behind
             const float away = (v.position.x * v.velocity.x + v.position.y * v.velocity.y + v.position.z * v.velocity.z) / d * ear.distance * ear.doppler;
             *pitch = std::clamp(343.0f / std::max(60.0f, 343.0f + away), 0.5f, 2.0f);
         }
@@ -214,14 +239,17 @@ void targets_of(const Voice& v, float (*g)[3], float* pitch, float* muffle) {
         const u32 b = v.bins[i].bin, c = v.channels > 1 ? u32(i) & 1 : 0;
         if (b >= kBins) continue;
         const float a = gain_of(level + v.bins[i].volume - bin_headroom[b]);
-        switch (b) {
-        case FL: case XFL: g[c][0] += a; break;
-        case FR: case XFR: g[c][1] += a; break;
-        case BL: case XBL: g[c][0] += a * 0.707f; break;
-        case BR: case XBR: g[c][1] += a * 0.707f; break;
-        case FC: g[c][0] += a * 0.707f; g[c][1] += a * 0.707f; break;
-        case LFE: g[c][0] += a * 0.5f; g[c][1] += a * 0.5f; break;
-        case I3DL2: g[c][2] += a; break;
+        if (b == I3DL2) { g[c][kWet] += a; continue; }
+        const u32 to = b < XFL ? b : b == XFL ? FL : b == XFR ? FR : b == XBL ? BL : b == XBR ? BR : kBins;
+        if (to == kBins) continue;
+        if (speakers == kMost) { g[c][to] += a; continue; }
+        switch (to) {
+        case FL: g[c][FL] += a; break;
+        case FR: g[c][FR] += a; break;
+        case BL: g[c][FL] += a * 0.707f; break;
+        case BR: g[c][FR] += a * 0.707f; break;
+        case FC: g[c][FL] += a * 0.707f; g[c][FR] += a * 0.707f; break;
+        case LFE: g[c][FL] += a * 0.5f; g[c][FR] += a * 0.5f; break;
         }
     }
 }
@@ -229,7 +257,8 @@ void targets_of(const Voice& v, float (*g)[3], float* pitch, float* muffle) {
 void stop(Voice& v) { v.playing = false; v.leaving = false; v.released = 0; v.fresh = true; }
 
 void mix_voice(Voice& v, float* out, float* wet, int n) {
-    float want[2][3], pitch, muffle;
+    Gains want;
+    float pitch, muffle;
     targets_of(v, want, &pitch, &muffle);
     const float env = envelope(v);
     if (v.released && env <= 0.0005f) { stop(v); v.pos = 0; return; }
@@ -261,9 +290,8 @@ void mix_voice(Voice& v, float* out, float* wet, int n) {
             float x = b + 0.5f * t * (d - a + t * (2 * a - 5 * b + 4 * d - e + t * (3 * (b - d) + e - a)));
             v.low[c] += (x - v.low[c]) * (1 - muffle * 0.85f);
             x = v.low[c];
-            out[s * 2] += x * (v.gain[c][0] + (want[c][0] - v.gain[c][0]) * k);
-            out[s * 2 + 1] += x * (v.gain[c][1] + (want[c][1] - v.gain[c][1]) * k);
-            wet[s] += x * (v.gain[c][2] + (want[c][2] - v.gain[c][2]) * k);
+            for (int o = 0; o < speakers; o++) out[s * speakers + o] += x * (v.gain[c][o] + (want[c][o] - v.gain[c][o]) * k);
+            wet[s] += x * (v.gain[c][kWet] + (want[c][kWet] - v.gain[c][kWet]) * k);
         }
         v.pos += step;
     }
@@ -274,30 +302,31 @@ void mix_voice(Voice& v, float* out, float* wet, int n) {
 void mix(float* out, int n) {
     std::lock_guard l(mutex);
     const float master = settings.muted ? 0 : settings.volume.load();
-    for (int done = 0; done < n; done += kBlock, out += kBlock * 2) {
+    for (int done = 0; done < n; done += kBlock, out += kBlock * speakers) {
         const int k = std::min(kBlock, n - done);
         float wet[kBlock] = {};
-        memset(out, 0, sizeof(float) * 2 * size_t(k));
+        memset(out, 0, sizeof(float) * size_t(speakers * k));
         for (auto& [a, v] : voices) if (v.playing) mix_voice(v, out, wet, k);
         if (settings.reverb) reverb.run(wet, out, k);
-        for (int i = 0; i < k * 2; i++) {
+        for (int i = 0; i < k * speakers; i++) {
             float x = out[i] * master;
             peak = std::max(peak * 0.99995f, std::abs(x));
             if (!settings.soft_clip) x = std::clamp(x, -1.0f, 1.0f);
             else if (std::abs(x) > 0.8f) x = std::copysign(0.8f + 0.2f * std::tanh((std::abs(x) - 0.8f) * 5), x);  // round off what would clip
             out[i] = x;
         }
-        if (recording) recording->insert(recording->end(), out, out + k * 2);
+        if (recording) recording->insert(recording->end(), out, out + k * speakers);
     }
 }
 void SDLCALL feed(void*, SDL_AudioStream* s, int more, int) {
     static thread_local std::vector<float> b;
+    const int frame = speakers * int(sizeof(float));
     while (more > 0) {
-        const int n = std::min(more / 8 + 1, 1024);
-        b.resize(size_t(n) * 2);
+        const int n = std::min(more / frame + 1, 1024);
+        b.resize(size_t(n * speakers));
         mix(b.data(), n);
-        SDL_PutAudioStreamData(s, b.data(), n * 8);
-        more -= n * 8;
+        SDL_PutAudioStreamData(s, b.data(), n * frame);
+        more -= n * frame;
     }
 }
 
@@ -512,18 +541,24 @@ bool start(std::string*) {
     for (auto& e : kEntries) if (const u32 a = symbol(e.name)) { replace(a, e.fn); n++; }
     if (!n) return true;
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
-    const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, kRate};
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, nullptr);
+    const bool ready = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    SDL_AudioSpec has{};
+    if (ready) SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &has, nullptr);
+    const int wanted = settings.speakers ? settings.speakers.load() : has.channels;
+    speakers = wanted >= kMost ? kMost : 2;
+    console.surround = speakers == kMost;  // the game decides from this what goes to which speaker
+    const SDL_AudioSpec spec{SDL_AUDIO_F32, speakers, kRate};
+    if (ready) stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, nullptr);
     if (stream) SDL_ResumeAudioStreamDevice(stream);
     else {
         log("sound: no device (%s)", SDL_GetError());
         clock_thread = std::thread([] {
             auto next = std::chrono::steady_clock::now();
-            float b[480 * 2];
+            float b[480 * kMost];
             while (!quit) { mix(b, 480); std::this_thread::sleep_until(next += std::chrono::milliseconds(10)); }
         });
     }
-    log("sound: %d DirectSound functions replaced", n);
+    log("sound: %d DirectSound functions replaced, %s (the device has %d channels)", n, speakers == kMost ? "5.1" : "stereo", has.channels);
     return true;
 }
 void shutdown() {
@@ -532,6 +567,7 @@ void shutdown() {
     if (stream) SDL_DestroyAudioStream(stream);
     stream = nullptr;
 }
+int channels() { return speakers; }
 void record(std::vector<float>* into) { std::lock_guard l(mutex); recording = into; }
 Stats stats() {
     std::lock_guard l(mutex);
@@ -551,7 +587,7 @@ std::string describe() {
         std::snprintf(b, sizeof b, "%06X %s%s %s %u Hz x%u %u bits, %u bytes at %X, loop %u+%u, at %.0f, volume %.0f - %.0f, bins", a, v.playing ? "plays" : "still", v.looping ? " looped" : "", v.adpcm() ? "adpcm" : "pcm", v.rate, v.channels, v.bits, v.bytes, v.data, v.loop_start, v.loop_length, v.pos, double(v.volume), double(v.headroom));
         out += b;
         for (int i = 0; i < v.bin_count; i++) { std::snprintf(b, sizeof b, " %u:%.0f", v.bins[i].bin, double(v.bins[i].volume)); out += b; }
-        if (v.spatial) { std::snprintf(b, sizeof b, ", in space at %.1f %.1f %.1f", double(v.position.x), double(v.position.y), double(v.position.z)); out += b; }
+        if (v.spatial) { std::snprintf(b, sizeof b, ", in space at %.1f %.1f %.1f, near %g, far %g, mode %u, direct %g", double(v.position.x), double(v.position.y), double(v.position.z), double(v.min), double(v.max), v.mode, double(v.direct)); out += b; }
         std::snprintf(b, sizeof b, ", loudest %d\n", loudest);
         out += b;
     }

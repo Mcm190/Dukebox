@@ -118,6 +118,7 @@ struct ConsoleSettings {
     u32 language = 1;  // 1 English, 2 Japanese, 3 German, 4 French, 5 Spanish, 6 Italian
     u32 region = 1;    // 1 North America
     bool widescreen = false;
+    bool surround = false;  // Dolby Digital, instead of stereo
     u32 av_pack = 4;   // 4: component, which allows progressive scan
 };
 extern ConsoleSettings console;

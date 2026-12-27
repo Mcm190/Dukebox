@@ -176,7 +176,7 @@ const std::unordered_map<u32, Export> exports = {
         switch (a[0]) {
         case 0x7: v = console.language; break;
         case 0x8: v = console.widescreen ? 0x00010000 : 0; break;
-        case 0x9: v = 0; break;                 // stereo
+        case 0x9: v = console.surround ? 0x00010002 : 0; break;  // surround with Dolby Digital, or stereo
         case 0x103: v = 0x00400100; break;      // NTSC-M, 60 Hz
         case 0x104: v = console.region; break;
         default: break;

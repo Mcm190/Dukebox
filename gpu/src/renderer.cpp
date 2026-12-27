@@ -191,12 +191,13 @@ bool grow(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage) {
     return true;
 }
 
-void barrier(VkCommandBuffer c, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
+void barrier(VkCommandBuffer c, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to, bool give_away = false) {  // `give_away`: to another API
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     b.oldLayout = from; b.newLayout = to;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.srcQueueFamilyIndex = give_away ? family : VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = give_away ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
     b.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -507,22 +508,34 @@ struct Recorder {
     bool rendering = false;
 
     void end() { if (rendering) vkCmdEndRendering(c); rendering = false; }
-    void begin() {
+    // What the last pass wrote must have arrived before the next one draws over it, also in the same layout.
+    void to_attachment(GpuTarget& t, VkImageLayout l) {
+        if (t.layout != l) return to_layout(c, t, l);
+        barrier(c, t.image, t.depth ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, l, l);
+    }
+    void begin(const VkClearAttachment* fresh = nullptr, u32 count = 0) {  // `fresh`: what starts out cleared
         if (rendering || !at.color.addr) return;
         color = &target(c, at.color, at.color.addr);
         // The pointer above stays valid: the map's nodes do not move.
         depth = at.depth.addr ? &target(c, at.depth, at.depth.addr) : nullptr;
-        to_layout(c, *color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        if (depth) to_layout(c, *depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        to_attachment(*color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (depth) to_attachment(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, sa;
         ca.imageView = color->view; ca.imageLayout = color->layout; ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         VkRenderingInfo r{VK_STRUCTURE_TYPE_RENDERING_INFO};
         r.renderArea.extent = {color->w, color->h};
         r.layerCount = 1; r.colorAttachmentCount = 1; r.pColorAttachments = &ca;
         if (depth) {
             da.imageView = depth->view; da.imageLayout = depth->layout; da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            r.pDepthAttachment = r.pStencilAttachment = &da;
+            sa = da;
+            r.pDepthAttachment = &da; r.pStencilAttachment = &sa;
             r.renderArea.extent = {std::min(color->w, depth->w), std::min(color->h, depth->h)};
+        }
+        for (u32 i = 0; i < count; i++) {
+            auto clear = [&](VkRenderingAttachmentInfo& a) { a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a.clearValue = fresh[i].clearValue; };
+            if (fresh[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) clear(ca);
+            if (depth && fresh[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) clear(da);
+            if (depth && fresh[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) clear(sa);
         }
         vkCmdBeginRendering(c, &r);
         const VkViewport vp{0, 0, float(color->w), float(color->h), 0, 1};
@@ -562,6 +575,14 @@ struct Recorder {
             a[n++].clearValue.depthStencil = {std::clamp(k.z, 0.0f, 1.0f), k.stencil & 255};
         }
         const VkClearRect r{scaled(k.rect, *color), 0, 1};
+        // All of it: a new pass that starts out cleared. Clearing inside a pass is a draw to some graphics cards. A player's
+        // Intel HD 620 showed black boxes of the last clear on the loading screens (CrazyTaxi3Recomp #4), which this should
+        // prevent; it could not be tried on such a card.
+        if (n && !r.rect.offset.x && !r.rect.offset.y && r.rect.extent.width == color->w && r.rect.extent.height == color->h && (!depth || (depth->w == color->w && depth->h == color->h))) {
+            end();
+            begin(a, n);
+            return;
+        }
         if (n && r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(c, n, a, 1, &r);
     }
     void copy(const Copy& k) {
@@ -1052,7 +1073,7 @@ void present(PerFrame& p, Pass& s, bool last) {
         const VkImage to = swap_images[image];
         barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         compose(c, swap_views[image], extent.width, extent.height, t);
-        barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, flip ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        barrier(c, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, flip ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, flip != nullptr);
     }
     vkCmdWriteTimestamp2(c, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.times, 1);
     check(vkEndCommandBuffer(c), "vkEndCommandBuffer");

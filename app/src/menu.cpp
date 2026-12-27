@@ -253,6 +253,8 @@ void Menu::graphics() {
 void Menu::sound() {
     slider("volume", "Volume", 0, 100, 5, 100, "Of everything the game plays.");
     slider("music", "Music", 0, 300, 10, port_.music_volume, "Of the music and the films, next to everything else. 100 % is how loud the game itself plays them.");
+    choice("speakers", "Speakers", {{"auto", "Auto"}, {"stereo", "Stereo"}, {"5.1", "5.1"}}, "auto",
+           "5.1 is the console's surround mix, as it came out of its digital output. Auto uses it when Windows or Linux says that the sound device has six channels or more.\n\nCounts from the next start of the game.");
     toggle("reverb", "Reverb", true, "The echo that the console's sound chip added in tunnels and halls.");
     choice("clip", "Loud sounds", {{"hard", "As on console"}, {"soft", "Softened"}}, "soft", "When too much plays at once, the console's mix is cut off, which crackles. Softened rounds the peaks off instead.");
 }

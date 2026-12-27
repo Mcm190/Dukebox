@@ -14,6 +14,7 @@ struct Settings {
     std::atomic<bool> muted{false};
     std::atomic<bool> reverb{true};
     std::atomic<bool> soft_clip{true};  // round off what is too loud instead of cutting it
+    std::atomic<int> speakers{0};       // counts at the start: 2 stereo, 6 for 5.1, 0 what the sound device has
 };
 extern Settings settings;
 
@@ -21,7 +22,8 @@ extern Settings settings;
 // that a game waiting for a sound to end carries on.
 bool start(std::string* error);
 void shutdown();
-// Everything played since the call, for tests: interleaved stereo at 48 kHz.
+int channels();  // of what is played: 2, or 6 in the order front left and right, centre, low, back left and right
+// Everything played since the call, for tests: interleaved, at 48 kHz.
 void record(std::vector<float>* into);
 
 struct Stats { u32 buffers, playing; float peak; };

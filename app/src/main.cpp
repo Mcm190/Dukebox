@@ -86,6 +86,8 @@ void apply(const Settings& s, const PortInfo& port) {
     audio::settings.volume = float(volume_of(s, "volume", 100, 0, 100)) / 100;
     audio::settings.music = float(volume_of(s, "music", port.music_volume, 0, 300)) / 100;
     audio::settings.reverb = s.get_bool("reverb", true);
+    const std::string speakers = s.get("speakers", "auto");
+    audio::settings.speakers = speakers == "5.1" ? 6 : speakers == "stereo" ? 2 : 0;
     audio::settings.soft_clip = s.get("clip", "soft") != "hard";
     input::settings.rumble = float(volume_of(s, "rumble", 100, 0, 100)) / 100;
     const std::string mouse = s.get("mouse", "off");
