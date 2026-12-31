@@ -223,7 +223,8 @@ void Analysis::drain() {
 void Analysis::scan_data() {
     for (auto& s : xbe.sections) {
         for (uint32_t a = (s.va + 3) & ~3u; a + 4 <= s.va + s.raw_size && a + 4 <= s.va + s.vsize; a += 4) {
-            if (covered[a - xbe.base]) continue;
+            // Compilers keep jump tables beside the code. One in data holds functions, even where a jump goes through it:
+            // other code may call the same table, so each of them has to exist by itself.
             if (is_code(a)) continue;
             const uint32_t v = xbe.u32(a);
             if (!is_code(v) || entries.count(v)) continue;
