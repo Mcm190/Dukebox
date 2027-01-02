@@ -215,6 +215,8 @@ void Menu::general() {
     slider("rumble", "Rumble", 0, 100, 10, 100, "How strongly the controller shakes when the game asks for it.");
     choice("frame_timing", "Frame timing", {{"display", "Match display"}, {"exact", "Exact 59.94 Hz"}}, "display",
            "The console showed 59.94 pictures a second. Match display runs at your screen's rate when that is within half a percent, so that every refresh gets a new picture.\n\nExact keeps the console's pace. A 60 Hz screen then shows one picture twice every 17 seconds or so.");
+    if (!port_.cheats.empty()) heading("CHEATS");
+    for (const Cheat& c : port_.cheats) toggle(c.name, c.label, false, c.help);
     heading("THIS PROGRAM");
     if (action("readme", "Read me", "Open", std::string(port_.window) + " " + port_.version + "\nMade with Dukebox " DUKEBOX_VERSION ", a toolchain that turns original Xbox games into native programs.\n\nThe game's code was built on this computer from your own disc.")) {
         std::error_code e;

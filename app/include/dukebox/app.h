@@ -34,6 +34,10 @@ private:
     bool changed_ = false;
 };
 
+struct Cheat {                   // an on/off switch, off at first; the port reads the setting `name`
+    const char *name, *label, *help;
+};
+
 struct PortInfo {
     const char* id = "";         // file names: <id>.toml beside the program, <id>_game.so built from the disc
     const char* title = "";      // "Crazy Taxi 3: High Roller"
@@ -47,6 +51,7 @@ struct PortInfo {
     bool draw_distance = false;  // the port reads the setting `draw_distance` (1 to 3)
     bool mouse_steering = false; // offer mouse movement as the left stick
     int music_volume = 100;      // where the setting `music` starts, in percent of what the game itself plays
+    std::vector<Cheat> cheats;   // in the General tab
     const char* controls[input::kControls] = {};  // what a control does in this game, or null
     const unsigned char* icon = nullptr;          // PNG
     unsigned icon_size = 0;

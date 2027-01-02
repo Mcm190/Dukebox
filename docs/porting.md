@@ -86,6 +86,8 @@ an argument on the stack, and `duke::ret(c, value, arguments)` returns without c
 - **Things that vanish at the sides of a wide picture** are the game's own visibility tests: widen their angle by
   `duke::gpu::picture_shape`.
 - **HUD at the edges**: set `duke::gpu::hud_place` around the functions that draw its parts, and `p.hud_edges = true`.
+- **Cheats**: `p.cheats = {{"unlock_all", "Unlock everything", "What it does."}}` adds a switch to the General tab. Read the
+  setting of that name in `p.apply`.
 - **Draw distance**: read the setting `draw_distance` in `p.apply`, and `p.draw_distance = true`.
 
 ## 5. Watch it from outside
